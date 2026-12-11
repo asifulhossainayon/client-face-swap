@@ -1,5 +1,5 @@
-// Client-Side Full-Video Face Swapper
-// MediaPipe FaceLandmarker (478 3D landmarks) + Delaunay Triangulation + 2D Affine Warping + WebAudio/MediaRecorder
+// FaceFusion Web Studio — Main Orchestrator
+// Unrestricted 100% Local Pipeline: MediaPipe 5-Keypoint Alignment + ONNX Runtime Web (ArcFace + InSwapper-128) + WebCodecs MP4
 
 const MEDIAPIPE_CDNS = [
   {
@@ -11,936 +11,968 @@ const MEDIAPIPE_CDNS = [
     name: "jsDelivr (latest)",
     moduleUrl: "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.mjs",
     wasmUrl: "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm"
-  },
-  {
-    name: "unpkg (0.10.21)",
-    moduleUrl: "https://unpkg.com/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs",
-    wasmUrl: "https://unpkg.com/@mediapipe/tasks-vision@0.10.21/wasm"
   }
 ];
 
-const MODEL_URLS = [
+const MODEL_TASK_URLS = [
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 ];
 
-// MediaPipe FaceMesh canonical outer jawline + forehead oval (36 indices)
-const FACE_OVAL_INDICES = [
-  10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
-  397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
-  172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109
+const MP4BOX_CDN = "https://cdn.jsdelivr.net/npm/mp4box@0.5.4/+esm";
+const MP4MUXER_CDN = "https://cdn.jsdelivr.net/npm/mp4-muxer@5.1.3/+esm";
+
+// InsightFace canonical 5-point templates
+const ARCFACE_DST_112 = [
+  { x: 38.2946, y: 51.6963 },
+  { x: 73.5318, y: 51.5014 },
+  { x: 56.0252, y: 71.7366 },
+  { x: 41.5493, y: 92.3655 },
+  { x: 70.7299, y: 92.2041 }
 ];
 
-// Dense interior facial anchors (eyebrows, eyes, nose, mouth, cheeks, forehead)
-const INTERIOR_ANCHOR_INDICES = [
-  // Eyebrows
-  70, 63, 105, 66, 107, 336, 296, 334, 293, 300,
-  // Left eye & Right eye
-  33, 160, 158, 133, 153, 144, 362, 385, 387, 263, 373, 380,
-  // Nose bridge, tip & wings
-  168, 6, 197, 195, 5, 4, 1, 98, 327, 129, 358,
-  // Outer & inner lips
-  61, 39, 0, 269, 291, 405, 17, 181, 78, 13, 308, 14,
-  // Forehead & cheeks
-  151, 9, 8, 50, 205, 280, 425, 36, 266
-];
+// 128x128 template applies InsightFace diff_x = 8.0 horizontal centering offset
+const INSWAPPER_DST_128 = ARCFACE_DST_112.map((p) => ({
+  x: p.x + 8.0,
+  y: p.y
+}));
 
-const MESH_VERTEX_INDICES = Array.from(
-  new Set([...FACE_OVAL_INDICES, ...INTERIOR_ANCHOR_INDICES])
-);
-
-const MAX_MISSED_FRAMES = 5;
+const MAX_OCCLUSION_HOLD_FRAMES = 5;
 
 const state = {
-  engineReady: false,
+  detectorReady: false,
   imageLandmarker: null,
   videoLandmarker: null,
-  activeDelegate: "GPU",
 
+  worker: null,
+  workerMsgId: 1,
+  workerPending: new Map(),
+  modelsReady: false,
+  activeEP: "wasm",
+
+  sourcePhotos: [], // [{ id, url, img, width, height, embedding: Float32Array }]
+  sourceIdentityReady: false,
+
+  videoFile: null,
+  videoUrl: null,
   videoLoaded: false,
-  videoHasAudio: true,
-  videoObjectUrl: null,
+  videoMeta: { width: 0, height: 0, duration: 0, fps: 30, codec: "—" },
 
-  faceLoaded: false,
-  faceLocked: false,
-  targetImageObjectUrl: null,
-  targetLandmarksPx: null,
-  delaunayTriangles: [], // Array of [meshIdxA, meshIdxB, meshIdxC] referencing MESH_VERTEX_INDICES
+  faceClusters: [], // [{ id, thumbUrl, embedding: Float32Array }]
+  selectedClusterId: -1, // -1 = Swap All Faces
 
-  viewMode: "side-by-side",
+  viewMode: "split", // split | side-by-side | swapped
   splitPercent: 50,
-  isProcessing: false,
-  cancelRequested: false,
-  monotonicVideoTsMs: 1000,
 
-  lastValidLandmarks: null,
-  missedFrames: 0,
+  isRendering: false,
+  cancelRenderRequested: false,
+  isPreviewPlaying: false,
+  monotonicTsMs: 1000,
 
-  exportedBlob: null,
-  exportedUrl: null,
-  exportedMime: "video/webm",
-  exportedExt: "webm",
+  // Per-slot EMA smoothing + 5-frame occlusion hold
+  trackHoldMap: new Map(), // slotIdx -> { keypoints, missed }
 
-  // Persistent WebAudio graph for <video>
+  outputBlob: null,
+  outputUrl: null,
+  outputExt: "mp4",
+
   audioCtx: null,
-  audioSourceNode: null,
+  audioSrcNode: null,
   audioDestNode: null,
   speakerGainNode: null
 };
 
-// Offscreen processing canvases
-const targetFaceCanvas = document.createElement("canvas");
+// Reusable offscreen processing canvases
 const originalFrameCanvas = document.createElement("canvas");
 const exportCanvas = document.createElement("canvas");
-const warpCanvas = document.createElement("canvas");
-const maskCanvas = document.createElement("canvas");
+const align112Canvas = document.createElement("canvas");
+align112Canvas.width = 112;
+align112Canvas.height = 112;
+const align128Canvas = document.createElement("canvas");
+align128Canvas.width = 128;
+align128Canvas.height = 128;
+const swapped128Canvas = document.createElement("canvas");
+swapped128Canvas.width = 128;
+swapped128Canvas.height = 128;
+const mask128Canvas = document.createElement("canvas");
+mask128Canvas.width = 128;
+mask128Canvas.height = 128;
+const sharp128Canvas = document.createElement("canvas");
+sharp128Canvas.width = 128;
+sharp128Canvas.height = 128;
 
 const el = {
-  enginePill: document.getElementById("enginePill"),
-  engineStatusText: document.getElementById("engineStatusText"),
-  retryEngineBtn: document.getElementById("retryEngineBtn"),
+  epBadge: document.getElementById("epBadge"),
+  epBadgeText: document.getElementById("epBadgeText"),
+  detectorBadge: document.getElementById("detectorBadge"),
+  detectorBadgeText: document.getElementById("detectorBadgeText"),
+  cacheBadge: document.getElementById("cacheBadge"),
+  cacheBadgeText: document.getElementById("cacheBadgeText"),
 
-  videoInput: document.getElementById("videoInput"),
-  videoDropzone: document.getElementById("videoDropzone"),
-  videoEmptyState: document.getElementById("videoEmptyState"),
-  sourceVideo: document.getElementById("sourceVideo"),
-  videoMetaResolution: document.getElementById("videoMetaResolution"),
-  videoMetaDuration: document.getElementById("videoMetaDuration"),
-  videoMetaAudio: document.getElementById("videoMetaAudio"),
+  epSelect: document.getElementById("epSelect"),
+  arcfaceStatus: document.getElementById("arcfaceStatus"),
+  inswapperStatus: document.getElementById("inswapperStatus"),
+  modelDownloadBox: document.getElementById("modelDownloadBox"),
+  modelDlLabel: document.getElementById("modelDlLabel"),
+  modelDlPct: document.getElementById("modelDlPct"),
+  modelDlFill: document.getElementById("modelDlFill"),
+  loadModelsBtn: document.getElementById("loadModelsBtn"),
+  clearCacheBtn: document.getElementById("clearCacheBtn"),
 
-  faceInput: document.getElementById("faceInput"),
-  faceDropzone: document.getElementById("faceDropzone"),
-  faceEmptyState: document.getElementById("faceEmptyState"),
-  facePreviewCanvas: document.getElementById("facePreviewCanvas"),
-  faceLockBadge: document.getElementById("faceLockBadge"),
-
-  colorMatchSlider: document.getElementById("colorMatchSlider"),
-  colorMatchValue: document.getElementById("colorMatchValue"),
-  featherSlider: document.getElementById("featherSlider"),
-  featherValue: document.getElementById("featherValue"),
-  opacitySlider: document.getElementById("opacitySlider"),
-  opacityValue: document.getElementById("opacityValue"),
+  confidenceSlider: document.getElementById("confidenceSlider"),
+  confidenceVal: document.getElementById("confidenceVal"),
   smoothingSlider: document.getElementById("smoothingSlider"),
-  smoothingValue: document.getElementById("smoothingValue"),
-  showMeshCheckbox: document.getElementById("showMeshCheckbox"),
+  smoothingVal: document.getElementById("smoothingVal"),
+  occlusionHoldToggle: document.getElementById("occlusionHoldToggle"),
 
-  diagnosticLog: document.getElementById("diagnosticLog"),
-  clearLogBtn: document.getElementById("clearLogBtn"),
+  maskBlurSlider: document.getElementById("maskBlurSlider"),
+  maskBlurVal: document.getElementById("maskBlurVal"),
+  maskPaddingSlider: document.getElementById("maskPaddingSlider"),
+  maskPaddingVal: document.getElementById("maskPaddingVal"),
+  opacitySlider: document.getElementById("opacitySlider"),
+  opacityVal: document.getElementById("opacityVal"),
+  colorTransferToggle: document.getElementById("colorTransferToggle"),
+  sharpenToggle: document.getElementById("sharpenToggle"),
 
-  modeBtns: Array.from(document.querySelectorAll(".mode-btn")),
-  startSwapBtn: document.getElementById("startSwapBtn"),
-  stopSwapBtn: document.getElementById("stopSwapBtn"),
-  previewFrameBtn: document.getElementById("previewFrameBtn"),
-  muteDuringProcessCheckbox: document.getElementById("muteDuringProcessCheckbox"),
-  downloadVideoBtn: document.getElementById("downloadVideoBtn"),
-
-  progressStatusLabel: document.getElementById("progressStatusLabel"),
-  progressPercentLabel: document.getElementById("progressPercentLabel"),
-  progressFill: document.getElementById("progressFill"),
-  fpsStat: document.getElementById("fpsStat"),
-  framesStat: document.getElementById("framesStat"),
-  heldStat: document.getElementById("heldStat"),
-  elapsedStat: document.getElementById("elapsedStat"),
-  etaStat: document.getElementById("etaStat"),
-  codecStat: document.getElementById("codecStat"),
-
-  viewportEmptyState: document.getElementById("viewportEmptyState"),
-  previewCanvas: document.getElementById("previewCanvas"),
-  splitOverlay: document.getElementById("splitOverlay"),
+  viewTabBtns: Array.from(document.querySelectorAll(".tab-btn")),
+  viewportPlaceholder: document.getElementById("viewportPlaceholder"),
+  viewportCanvas: document.getElementById("viewportCanvas"),
+  splitSliderOverlay: document.getElementById("splitSliderOverlay"),
+  splitLineVisual: document.getElementById("splitLineVisual"),
   splitRange: document.getElementById("splitRange"),
 
-  exportResultPanel: document.getElementById("exportResultPanel"),
-  exportFileInfo: document.getElementById("exportFileInfo"),
-  exportedVideoPlayer: document.getElementById("exportedVideoPlayer")
+  playPreviewBtn: document.getElementById("playPreviewBtn"),
+  scrubTimeCur: document.getElementById("scrubTimeCur"),
+  frameScrubBar: document.getElementById("frameScrubBar"),
+  scrubTimeDur: document.getElementById("scrubTimeDur"),
+  refreshFrameBtn: document.getElementById("refreshFrameBtn"),
+
+  scanFacesBtn: document.getElementById("scanFacesBtn"),
+  faceStrip: document.getElementById("faceStrip"),
+  swapAllChip: document.getElementById("swapAllChip"),
+
+  consoleLog: document.getElementById("consoleLog"),
+  clearConsoleBtn: document.getElementById("clearConsoleBtn"),
+
+  sourceFaceInput: document.getElementById("sourceFaceInput"),
+  sourceDropzone: document.getElementById("sourceDropzone"),
+  sourceThumbs: document.getElementById("sourceThumbs"),
+  embeddingStatus: document.getElementById("embeddingStatus"),
+
+  targetVideoInput: document.getElementById("targetVideoInput"),
+  videoDropzone: document.getElementById("videoDropzone"),
+  videoDzEmpty: document.getElementById("videoDzEmpty"),
+  hiddenSourceVideo: document.getElementById("hiddenSourceVideo"),
+  specRes: document.getElementById("specRes"),
+  specFps: document.getElementById("specFps"),
+  specCodec: document.getElementById("specCodec"),
+  specDur: document.getElementById("specDur"),
+
+  pipelineModeText: document.getElementById("pipelineModeText"),
+  renderStageLabel: document.getElementById("renderStageLabel"),
+  renderPctLabel: document.getElementById("renderPctLabel"),
+  renderProgressFill: document.getElementById("renderProgressFill"),
+  statFrames: document.getElementById("statFrames"),
+  statFps: document.getElementById("statFps"),
+  statEta: document.getElementById("statEta"),
+  statHeld: document.getElementById("statHeld"),
+
+  renderVideoBtn: document.getElementById("renderVideoBtn"),
+  cancelRenderBtn: document.getElementById("cancelRenderBtn"),
+  downloadOutputBtn: document.getElementById("downloadOutputBtn"),
+  outputPreviewWrap: document.getElementById("outputPreviewWrap"),
+  outputSizeLabel: document.getElementById("outputSizeLabel"),
+  outputVideoPlayer: document.getElementById("outputVideoPlayer")
 };
 
 /* -------------------------------------------------------------------------- */
-/* Diagnostic Logging & UI State                                              */
+/* Console Logging & UI State Helpers                                         */
 /* -------------------------------------------------------------------------- */
 
-function logDiag(message, level = "info") {
+function logMsg(message, level = "info") {
   const row = document.createElement("div");
-  row.className = `log-line ${level}`;
+  row.className = `log-row ${level}`;
 
-  const time = document.createElement("span");
-  time.className = "log-time";
-  const now = new Date();
-  time.textContent = now.toTimeString().slice(0, 8);
+  const ts = document.createElement("span");
+  ts.className = "log-ts";
+  ts.textContent = new Date().toTimeString().slice(0, 8);
 
-  const msg = document.createElement("span");
-  msg.className = "log-msg";
-  msg.textContent = message;
+  const txt = document.createElement("span");
+  txt.className = "log-txt";
+  txt.textContent = message;
 
-  row.append(time, msg);
-  el.diagnosticLog.appendChild(row);
-  el.diagnosticLog.scrollTop = el.diagnosticLog.scrollHeight;
+  row.append(ts, txt);
+  el.consoleLog.appendChild(row);
+  el.consoleLog.scrollTop = el.consoleLog.scrollHeight;
 }
 
-function setEngineStatus(kind, text) {
-  el.enginePill.className = `engine-pill ${kind}`;
-  el.engineStatusText.textContent = text;
-  el.retryEngineBtn.classList.toggle("hidden", kind !== "error");
+function setPill(pillEl, textEl, kind, text) {
+  pillEl.className = `pill pill-${kind}`;
+  textEl.textContent = text;
 }
 
-function updateActionButtons() {
-  const ready = state.engineReady && state.videoLoaded && state.faceLocked;
-  el.startSwapBtn.disabled = !ready || state.isProcessing;
-  el.previewFrameBtn.disabled = !ready || state.isProcessing;
-  el.stopSwapBtn.classList.toggle("hidden", !state.isProcessing);
-  el.startSwapBtn.classList.toggle("hidden", state.isProcessing);
-  el.downloadVideoBtn.disabled = !state.exportedBlob || state.isProcessing;
-
-  if (!state.isProcessing) {
-    if (!state.engineReady) {
-      el.progressStatusLabel.textContent = "Initializing MediaPipe 478-landmark detector...";
-    } else if (!state.videoLoaded && !state.faceLocked) {
-      el.progressStatusLabel.textContent = "Upload a source video and target replacement face photo.";
-    } else if (!state.videoLoaded) {
-      el.progressStatusLabel.textContent = "Target face locked. Now upload a source video.";
-    } else if (!state.faceLocked) {
-      el.progressStatusLabel.textContent = "Video loaded. Upload a clear frontal target face photo.";
-    } else if (!state.exportedBlob) {
-      el.progressStatusLabel.textContent = 'Ready! Click "Preview Current Frame" or "Start Full Video Swap".';
-    }
-  }
+function formatClock(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "00:00.0";
+  const m = Math.floor(sec / 60);
+  const s = (sec % 60).toFixed(1).padStart(4, "0");
+  return `${String(m).padStart(2, "0")}:${s}`;
 }
 
-function formatDuration(sec) {
-  if (!Number.isFinite(sec) || sec < 0) return "00:00";
+function formatShortEta(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "—";
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-/* -------------------------------------------------------------------------- */
-/* MediaPipe FaceLandmarker Initialization (with CDN & Delegate Fallback)     */
-/* -------------------------------------------------------------------------- */
+function updateButtons() {
+  const canPreview = state.detectorReady && state.videoLoaded && !state.isRendering;
+  el.playPreviewBtn.disabled = !canPreview;
+  el.frameScrubBar.disabled = !canPreview;
+  el.refreshFrameBtn.disabled = !canPreview;
+  el.scanFacesBtn.disabled = !(state.detectorReady && state.modelsReady && state.videoLoaded && !state.isRendering);
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  const canRender =
+    state.detectorReady &&
+    state.modelsReady &&
+    state.sourceIdentityReady &&
+    state.videoLoaded &&
+    !state.isRendering;
+
+  el.renderVideoBtn.disabled = !canRender;
+  el.renderVideoBtn.classList.toggle("hidden", state.isRendering);
+  el.cancelRenderBtn.classList.toggle("hidden", !state.isRendering);
+  el.downloadOutputBtn.disabled = !state.outputBlob || state.isRendering;
+  el.loadModelsBtn.disabled = state.isRendering;
+
+  if (!state.isRendering && !state.outputBlob) {
+    if (!state.modelsReady) {
+      el.renderStageLabel.textContent = "Click 'Load / Download Models' to initialize ONNX weights";
+    } else if (!state.sourceIdentityReady) {
+      el.renderStageLabel.textContent = "Add one or more source face photos";
+    } else if (!state.videoLoaded) {
+      el.renderStageLabel.textContent = "Upload a target video to begin";
+    } else {
+      el.renderStageLabel.textContent = "Ready — scrub preview or click 'Render Full Video'";
+    }
+  }
 }
 
-async function createLandmarkerWithFallback(FilesetResolver, FaceLandmarker, vision, runningMode) {
-  const delegates = ["GPU", "CPU"];
-  let lastError = null;
+/* -------------------------------------------------------------------------- */
+/* Web Worker RPC Bridge                                                      */
+/* -------------------------------------------------------------------------- */
 
-  for (const modelUrl of MODEL_URLS) {
+function callWorker(action, payload = {}, transfer = []) {
+  return new Promise((resolve, reject) => {
+    const id = state.workerMsgId++;
+    state.workerPending.set(id, { resolve, reject });
+    state.worker.postMessage({ id, action, payload }, transfer);
+  });
+}
+
+function initWorker() {
+  state.worker = new Worker("inference.worker.js", { type: "module" });
+
+  state.worker.onmessage = (event) => {
+    const msg = event.data;
+    if (msg.type === "log") {
+      logMsg(msg.message, msg.level);
+      return;
+    }
+    if (msg.type === "model-status") {
+      const targetEl = msg.modelId === "arcface" ? el.arcfaceStatus : el.inswapperStatus;
+      targetEl.className = `mini-status ${msg.status}`;
+      targetEl.textContent =
+        msg.status === "cached" ? "Ready" : msg.status === "loading" ? "Loading..." : msg.status;
+      return;
+    }
+    if (msg.type === "download-progress") {
+      el.modelDownloadBox.classList.remove("hidden");
+      const mbLoaded = (msg.loaded / (1024 * 1024)).toFixed(1);
+      const mbTotal = msg.total ? (msg.total / (1024 * 1024)).toFixed(1) : "?";
+      const pct = msg.total ? Math.min(100, (msg.loaded / msg.total) * 100) : 0;
+      el.modelDlLabel.textContent = `Downloading ${msg.label} (${mbLoaded}/${mbTotal} MB)`;
+      el.modelDlPct.textContent = `${pct.toFixed(0)}%`;
+      el.modelDlFill.style.width = `${pct.toFixed(1)}%`;
+      return;
+    }
+    if (msg.type === "models-ready") {
+      el.modelDownloadBox.classList.add("hidden");
+      state.activeEP = msg.ep;
+      state.modelsReady = true;
+      const epLabel = msg.ep === "webgpu" ? "WebGPU" : "WASM SIMD";
+      setPill(el.epBadge, el.epBadgeText, "ready", `ONNX: ${epLabel}`);
+      setPill(el.cacheBadge, el.cacheBadgeText, "ready", "Models: Cached ✓");
+      logMsg(`Neural models ready on ${epLabel}.`, "success");
+      updateButtons();
+      return;
+    }
+
+    const pending = state.workerPending.get(msg.id);
+    if (!pending) return;
+    state.workerPending.delete(msg.id);
+    if (msg.ok) pending.resolve(msg.result);
+    else pending.reject(new Error(msg.error || "Worker error"));
+  };
+
+  state.worker.onerror = (err) => {
+    logMsg(`Inference Worker error: ${err.message}`, "error");
+    setPill(el.epBadge, el.epBadgeText, "error", "Worker Error");
+  };
+
+  callWorker("init-runtime")
+    .then(({ hasWebGpu, cache }) => {
+      const epText = hasWebGpu ? "WebGPU Ready" : "WASM SIMD Ready";
+      setPill(el.epBadge, el.epBadgeText, "idle", epText);
+
+      if (cache.arcfaceCached) {
+        el.arcfaceStatus.className = "mini-status cached";
+        el.arcfaceStatus.textContent = "Cached";
+      }
+      if (cache.inswapperCached) {
+        el.inswapperStatus.className = "mini-status cached";
+        el.inswapperStatus.textContent = "Cached";
+      }
+
+      if (cache.arcfaceCached && cache.inswapperCached) {
+        setPill(el.cacheBadge, el.cacheBadgeText, "idle", "Models: Cached (Click Load)");
+        logMsg("Cached ONNX weights found in IndexedDB. Auto-loading sessions...", "info");
+        triggerModelLoad();
+      } else {
+        logMsg("ONNX Runtime Worker ready. Click 'Load / Download Models' to fetch weights.", "info");
+      }
+    })
+    .catch((err) => {
+      setPill(el.epBadge, el.epBadgeText, "error", "Runtime Init Failed");
+      logMsg(`ONNX runtime initialization failed: ${err.message}`, "error");
+    });
+}
+
+async function triggerModelLoad() {
+  try {
+    state.modelsReady = false;
+    updateButtons();
+    setPill(el.epBadge, el.epBadgeText, "loading", "Compiling ONNX...");
+    await callWorker("load-models", { ep: el.epSelect.value });
+    if (state.sourcePhotos.length > 0) {
+      await extractAllSourceEmbeddings();
+    }
+  } catch (err) {
+    setPill(el.epBadge, el.epBadgeText, "error", "Model Load Failed");
+    el.modelDownloadBox.classList.add("hidden");
+    logMsg(`Model loading failed: ${err.message}`, "error");
+    updateButtons();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* MediaPipe 5-Keypoint Detector (Unrestricted Low-Threshold Support)         */
+/* -------------------------------------------------------------------------- */
+
+async function createMediaPipeLandmarker(FilesetResolver, FaceLandmarker, vision, runningMode, confidence) {
+  const delegates = ["GPU", "CPU"];
+  let lastErr = null;
+
+  for (const modelUrl of MODEL_TASK_URLS) {
     for (const delegate of delegates) {
       try {
-        const landmarker = await FaceLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: modelUrl,
-            delegate
-          },
+        return await FaceLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: modelUrl, delegate },
           runningMode,
-          numFaces: 1,
-          minFaceDetectionConfidence: 0.45,
-          minFacePresenceConfidence: 0.45,
-          minTrackingConfidence: 0.45,
+          numFaces: 5,
+          minFaceDetectionConfidence: confidence,
+          minFacePresenceConfidence: confidence,
+          minTrackingConfidence: confidence,
           outputFaceBlendshapes: false,
           outputFacialTransformationMatrixes: false
         });
-        state.activeDelegate = delegate;
-        return landmarker;
       } catch (err) {
-        lastError = err;
-        logDiag(
-          `FaceLandmarker (${runningMode}, ${delegate}) failed on ${modelUrl.split("/").slice(-2).join("/")}: ${err.message}`,
-          "warning"
-        );
+        lastErr = err;
       }
     }
   }
-
-  throw lastError || new Error(`Unable to initialize FaceLandmarker (${runningMode}).`);
+  throw lastErr || new Error(`Failed to initialize FaceLandmarker (${runningMode}).`);
 }
 
-async function initMediaPipeEngine() {
-  setEngineStatus("loading", "Loading MediaPipe Vision...");
-  state.engineReady = false;
-  updateActionButtons();
+async function initKeypointDetector() {
+  setPill(el.detectorBadge, el.detectorBadgeText, "loading", "Loading 5-KP Detector...");
+  const confidence = Number(el.confidenceSlider.value);
 
-  let lastError = null;
-
-  for (let i = 0; i < MEDIAPIPE_CDNS.length; i += 1) {
-    const cdn = MEDIAPIPE_CDNS[i];
+  for (const cdn of MEDIAPIPE_CDNS) {
     try {
-      logDiag(`Attempting MediaPipe import from ${cdn.name}...`, "info");
-      setEngineStatus("loading", `Loading MediaPipe (${i + 1}/${MEDIAPIPE_CDNS.length})...`);
-
-      const visionPkg = await import(cdn.moduleUrl);
-      const { FilesetResolver, FaceLandmarker } = visionPkg;
-      if (!FilesetResolver || !FaceLandmarker) {
-        throw new Error("vision_bundle.mjs missing FilesetResolver or FaceLandmarker.");
-      }
-
+      const pkg = await import(cdn.moduleUrl);
+      const { FilesetResolver, FaceLandmarker } = pkg;
       const vision = await FilesetResolver.forVisionTasks(cdn.wasmUrl);
-      logDiag(`WASM runtime resolved from ${cdn.name}. Loading 478-landmark models...`, "info");
 
-      if (state.imageLandmarker) {
-        try { state.imageLandmarker.close(); } catch (_) {}
-      }
-      if (state.videoLandmarker) {
-        try { state.videoLandmarker.close(); } catch (_) {}
-      }
-
-      state.imageLandmarker = await createLandmarkerWithFallback(
+      state.imageLandmarker = await createMediaPipeLandmarker(
         FilesetResolver,
         FaceLandmarker,
         vision,
-        "IMAGE"
+        "IMAGE",
+        confidence
       );
-      state.videoLandmarker = await createLandmarkerWithFallback(
+      state.videoLandmarker = await createMediaPipeLandmarker(
         FilesetResolver,
         FaceLandmarker,
         vision,
-        "VIDEO"
+        "VIDEO",
+        confidence
       );
 
-      state.engineReady = true;
-      setEngineStatus("ready", `MediaPipe Ready (${state.activeDelegate})`);
-      logDiag(`MediaPipe FaceLandmarker ready (${state.activeDelegate} delegate, 478 landmarks).`, "success");
-      updateActionButtons();
-
-      // Re-detect target face if user already uploaded a photo before engine finished
-      if (state.faceLoaded && !state.faceLocked) {
-        detectTargetFaceLandmarks();
-      }
+      state.detectorReady = true;
+      setPill(el.detectorBadge, el.detectorBadgeText, "ready", "5-KP Detector Ready");
+      logMsg(`MediaPipe 5-keypoint detector ready (${cdn.name}, threshold=${confidence}).`, "success");
+      updateButtons();
       return;
     } catch (err) {
-      lastError = err;
-      logDiag(`CDN ${cdn.name} failed: ${err.message}`, "warning");
-      await delay(500);
+      logMsg(`Detector CDN ${cdn.name} failed: ${err.message}`, "warning");
     }
   }
 
-  setEngineStatus("error", "MediaPipe Load Failed");
-  logDiag(`All MediaPipe CDNs failed: ${lastError ? lastError.message : "Unknown error"}`, "error");
-  updateActionButtons();
+  setPill(el.detectorBadge, el.detectorBadgeText, "error", "Detector Failed");
+  logMsg("Failed to initialize MediaPipe keypoint detector.", "error");
 }
 
-/* -------------------------------------------------------------------------- */
-/* Bowyer-Watson Delaunay Triangulation & Geometry Helpers                    */
-/* -------------------------------------------------------------------------- */
-
-function isPointInPolygon(px, py, polygon) {
-  let inside = false;
-  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    const xi = polygon[i].x;
-    const yi = polygon[i].y;
-    const xj = polygon[j].x;
-    const yj = polygon[j].y;
-
-    const intersect =
-      yi > py !== yj > py &&
-      px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
-    if (intersect) inside = !inside;
-  }
-  return inside;
-}
-
-function circumcircleContains(p1, p2, p3, p) {
-  const ax = p1.x - p.x;
-  const ay = p1.y - p.y;
-  const bx = p2.x - p.x;
-  const by = p2.y - p.y;
-  const cx = p3.x - p.x;
-  const cy = p3.y - p.y;
-
-  const orient =
-    (p2.x - p1.x) * (p3.y - p1.y) - (p2.y - p1.y) * (p3.x - p1.x);
-
-  const det =
-    (ax * ax + ay * ay) * (bx * cy - cx * by) -
-    (bx * bx + by * by) * (ax * cy - cx * ay) +
-    (cx * cx + cy * cy) * (ax * by - bx * ay);
-
-  return orient > 0 ? det > 0 : det < 0;
-}
-
-function computeDelaunayTriangles(points, ovalPolygon) {
-  if (points.length < 3) return [];
-
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-
-  for (const p of points) {
-    if (p.x < minX) minX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y > maxY) maxY = p.y;
-  }
-
-  const dx = maxX - minX;
-  const dy = maxY - minY;
-  const deltaMax = Math.max(dx, dy, 10);
-  const midX = (minX + maxX) / 2;
-  const midY = (minY + maxY) / 2;
-
-  const st0 = { x: midX - 20 * deltaMax, y: midY - deltaMax, _super: true };
-  const st1 = { x: midX, y: midY + 20 * deltaMax, _super: true };
-  const st2 = { x: midX + 20 * deltaMax, y: midY - deltaMax, _super: true };
-
-  const allPts = [...points, st0, st1, st2];
-  const superIdx0 = points.length;
-  const superIdx1 = points.length + 1;
-  const superIdx2 = points.length + 2;
-
-  let triangles = [[superIdx0, superIdx1, superIdx2]];
-
-  for (let i = 0; i < points.length; i += 1) {
-    const pt = allPts[i];
-    const badTriangles = [];
-
-    for (let t = 0; t < triangles.length; t += 1) {
-      const [a, b, c] = triangles[t];
-      if (circumcircleContains(allPts[a], allPts[b], allPts[c], pt)) {
-        badTriangles.push(triangles[t]);
-      }
-    }
-
-    const edgeCount = new Map();
-    const addEdge = (u, v) => {
-      const key = u < v ? `${u}_${v}` : `${v}_${u}`;
-      const existing = edgeCount.get(key);
-      if (existing) {
-        existing.count += 1;
-      } else {
-        edgeCount.set(key, { u, v, count: 1 });
-      }
-    };
-
-    for (const tri of badTriangles) {
-      addEdge(tri[0], tri[1]);
-      addEdge(tri[1], tri[2]);
-      addEdge(tri[2], tri[0]);
-    }
-
-    const badSet = new Set(badTriangles);
-    triangles = triangles.filter((t) => !badSet.has(t));
-
-    for (const edge of edgeCount.values()) {
-      if (edge.count === 1) {
-        triangles.push([edge.u, edge.v, i]);
-      }
-    }
-  }
-
-  // Remove super-triangle vertices and prune any triangle outside the facial oval
-  const validTriangles = [];
-  for (const [a, b, c] of triangles) {
-    if (a >= superIdx0 || b >= superIdx0 || c >= superIdx0) continue;
-    const pa = points[a];
-    const pb = points[b];
-    const pc = points[c];
-
-    const cx = (pa.x + pb.x + pc.x) / 3;
-    const cy = (pa.y + pb.y + pc.y) / 3;
-    if (isPointInPolygon(cx, cy, ovalPolygon)) {
-      validTriangles.push([a, b, c]);
-    }
-  }
-
-  return validTriangles;
-}
-
-function normalizedToPixelPoints(landmarks, width, height) {
-  return landmarks.map((lm) => ({
-    x: lm.x * width,
-    y: lm.y * height,
-    z: lm.z || 0
-  }));
-}
-
-/* -------------------------------------------------------------------------- */
-/* Target Face Photo Upload & 478-Landmark Locking                            */
-/* -------------------------------------------------------------------------- */
-
-function renderTargetFacePreview() {
-  if (!state.faceLoaded) return;
-  const canvas = el.facePreviewCanvas;
-  canvas.width = targetFaceCanvas.width;
-  canvas.height = targetFaceCanvas.height;
-
-  const ctx = canvas.getContext("2d");
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(targetFaceCanvas, 0, 0);
-
-  if (state.faceLocked && state.targetLandmarksPx && el.showMeshCheckbox.checked) {
-    ctx.save();
-    // Draw Delaunay mesh wireframe
-    ctx.strokeStyle = "rgba(34, 211, 238, 0.38)";
-    ctx.lineWidth = Math.max(1, canvas.width / 420);
-
-    const meshPts = MESH_VERTEX_INDICES.map((idx) => state.targetLandmarksPx[idx]);
-    ctx.beginPath();
-    for (const [a, b, c] of state.delaunayTriangles) {
-      const pa = meshPts[a];
-      const pb = meshPts[b];
-      const pc = meshPts[c];
-      ctx.moveTo(pa.x, pa.y);
-      ctx.lineTo(pb.x, pb.y);
-      ctx.lineTo(pc.x, pc.y);
-      ctx.closePath();
-    }
-    ctx.stroke();
-
-    // Draw 478 landmark dots
-    ctx.fillStyle = "rgba(16, 185, 129, 0.85)";
-    const dotRadius = Math.max(1.2, canvas.width / 320);
-    for (const pt of state.targetLandmarksPx) {
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, dotRadius, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  el.faceEmptyState.classList.add("hidden");
-  canvas.classList.remove("hidden");
-}
-
-function detectTargetFaceLandmarks() {
-  if (!state.faceLoaded) return;
-  if (!state.engineReady || !state.imageLandmarker) {
-    logDiag("Target photo loaded; waiting for MediaPipe ImageLandmarker...", "info");
-    return;
-  }
-
+function updateDetectorConfidence() {
+  const c = Number(el.confidenceSlider.value);
+  if (!state.detectorReady) return;
   try {
-    const result = state.imageLandmarker.detect(targetFaceCanvas);
-    if (!result.faceLandmarks || result.faceLandmarks.length === 0) {
-      state.faceLocked = false;
-      state.targetLandmarksPx = null;
-      state.delaunayTriangles = [];
-      el.faceLockBadge.className = "lock-badge failed";
-      el.faceLockBadge.textContent = "No Face Found";
-      logDiag("No face detected in target photo. Use a clear, front-facing portrait.", "warning");
-      renderTargetFacePreview();
-      updateActionButtons();
-      return;
-    }
-
-    const rawLandmarks = result.faceLandmarks[0];
-    const pxPts = normalizedToPixelPoints(
-      rawLandmarks,
-      targetFaceCanvas.width,
-      targetFaceCanvas.height
-    );
-
-    const meshPoints = MESH_VERTEX_INDICES.map((idx) => pxPts[idx]);
-    const ovalPolygon = FACE_OVAL_INDICES.map((idx) => pxPts[idx]);
-    const triangles = computeDelaunayTriangles(meshPoints, ovalPolygon);
-
-    if (triangles.length < 10) {
-      throw new Error("Delaunay triangulation produced insufficient facial triangles.");
-    }
-
-    state.targetLandmarksPx = pxPts;
-    state.delaunayTriangles = triangles;
-    state.faceLocked = true;
-
-    el.faceLockBadge.className = "lock-badge locked";
-    el.faceLockBadge.textContent = "Face Locked ✓";
-    logDiag(
-      `Target face locked (${rawLandmarks.length} landmarks, ${triangles.length} Delaunay triangles).`,
-      "success"
-    );
-
-    renderTargetFacePreview();
-    updateActionButtons();
+    state.imageLandmarker?.setOptions({
+      minFaceDetectionConfidence: c,
+      minFacePresenceConfidence: c,
+      minTrackingConfidence: c
+    });
+    state.videoLandmarker?.setOptions({
+      minFaceDetectionConfidence: c,
+      minFacePresenceConfidence: c,
+      minTrackingConfidence: c
+    });
   } catch (err) {
-    state.faceLocked = false;
-    el.faceLockBadge.className = "lock-badge failed";
-    el.faceLockBadge.textContent = "Detection Error";
-    logDiag(`Target face detection error: ${err.message}`, "error");
-    updateActionButtons();
+    logMsg(`Confidence update note: ${err.message}`, "warning");
   }
 }
 
-function handleFacePhotoUpload(file) {
-  if (!file || !file.type.startsWith("image/")) {
-    logDiag("Invalid file type for target face. Please select JPG, PNG, or WebP.", "warning");
-    return;
-  }
+function extract5KeypointsPx(landmarks, width, height) {
+  const avg = (idxA, idxB) => ({
+    x: ((landmarks[idxA].x + landmarks[idxB].x) * 0.5) * width,
+    y: ((landmarks[idxA].y + landmarks[idxB].y) * 0.5) * height
+  });
 
-  if (state.targetImageObjectUrl) {
-    URL.revokeObjectURL(state.targetImageObjectUrl);
-  }
-  state.targetImageObjectUrl = URL.createObjectURL(file);
+  // Left eye, Right eye, Nose tip, Left mouth corner, Right mouth corner
+  return [
+    avg(33, 133),
+    avg(362, 263),
+    { x: landmarks[1].x * width, y: landmarks[1].y * height },
+    { x: landmarks[61].x * width, y: landmarks[61].y * height },
+    { x: landmarks[291].x * width, y: landmarks[291].y * height }
+  ];
+}
 
-  const img = new Image();
-  img.onload = () => {
-    const maxDim = 1024;
-    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
-    targetFaceCanvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-    targetFaceCanvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-
-    const ctx = targetFaceCanvas.getContext("2d");
-    ctx.clearRect(0, 0, targetFaceCanvas.width, targetFaceCanvas.height);
-    ctx.drawImage(img, 0, 0, targetFaceCanvas.width, targetFaceCanvas.height);
-
-    state.faceLoaded = true;
-    state.faceLocked = false;
-    logDiag(
-      `Target photo "${file.name}" loaded (${targetFaceCanvas.width}x${targetFaceCanvas.height}).`,
-      "info"
-    );
-    renderTargetFacePreview();
-    detectTargetFaceLandmarks();
-  };
-  img.onerror = () => {
-    logDiag("Failed to decode target face image.", "error");
-  };
-  img.src = state.targetImageObjectUrl;
+function computeFaceBoundingBox(keypoints, width, height) {
+  const eyeDist = Math.hypot(keypoints[1].x - keypoints[0].x, keypoints[1].y - keypoints[0].y);
+  const cx = (keypoints[0].x + keypoints[1].x + keypoints[2].x + keypoints[3].x + keypoints[4].x) / 5;
+  const cy = (keypoints[0].y + keypoints[1].y + keypoints[2].y + keypoints[3].y + keypoints[4].y) / 5;
+  const boxSize = Math.max(40, eyeDist * 2.75);
+  const x = Math.max(0, Math.round(cx - boxSize * 0.5));
+  const y = Math.max(0, Math.round(cy - boxSize * 0.48));
+  const w = Math.min(width - x, Math.round(boxSize));
+  const h = Math.min(height - y, Math.round(boxSize));
+  return { x, y, w, h };
 }
 
 /* -------------------------------------------------------------------------- */
-/* Source Video Loading & Audio Stream Setup                                  */
+/* Umeyama 2D Similarity Transform & Inverse Warp                             */
 /* -------------------------------------------------------------------------- */
 
-function handleVideoUpload(file) {
-  if (!file || !file.type.startsWith("video/")) {
-    logDiag("Invalid video file. Please upload MP4, WebM, or MOV.", "warning");
-    return;
+function estimateSimilarityTransform(srcPts, dstPts) {
+  const n = srcPts.length;
+  let sxMean = 0, syMean = 0, dxMean = 0, dyMean = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    sxMean += srcPts[i].x;
+    syMean += srcPts[i].y;
+    dxMean += dstPts[i].x;
+    dyMean += dstPts[i].y;
+  }
+  sxMean /= n;
+  syMean /= n;
+  dxMean /= n;
+  dyMean /= n;
+
+  let varSrc = 0;
+  let a = 0;
+  let b = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const sx = srcPts[i].x - sxMean;
+    const sy = srcPts[i].y - syMean;
+    const dx = dstPts[i].x - dxMean;
+    const dy = dstPts[i].y - dyMean;
+
+    varSrc += sx * sx + sy * sy;
+    a += dx * sx + dy * sy;
+    b += dy * sx - dx * sy;
   }
 
-  if (state.isProcessing) {
-    stopVideoProcessing(true);
-  }
+  varSrc /= n;
+  a /= n;
+  b /= n;
 
-  if (state.videoObjectUrl) {
-    URL.revokeObjectURL(state.videoObjectUrl);
-  }
-  state.videoObjectUrl = URL.createObjectURL(file);
+  const normAB = Math.hypot(a, b) || 1e-9;
+  const scale = normAB / Math.max(1e-9, varSrc);
+  const cos = a / normAB;
+  const sin = b / normAB;
 
-  el.sourceVideo.src = state.videoObjectUrl;
-  el.sourceVideo.load();
-  el.videoEmptyState.classList.add("hidden");
-  el.sourceVideo.classList.remove("hidden");
+  const m00 = scale * cos;
+  const m01 = -scale * sin;
+  const m10 = scale * sin;
+  const m11 = scale * cos;
 
-  state.videoLoaded = true;
-  state.lastValidLandmarks = null;
-  state.missedFrames = 0;
+  const tx = dxMean - (m00 * sxMean + m01 * syMean);
+  const ty = dyMean - (m10 * sxMean + m11 * syMean);
 
-  logDiag(`Source video "${file.name}" selected (${(file.size / (1024 * 1024)).toFixed(2)} MB).`, "info");
-  updateActionButtons();
+  return { a: m00, b: m10, c: m01, d: m11, e: tx, f: ty };
 }
 
-function ensureAudioGraph() {
-  if (state.audioCtx) {
-    if (state.audioCtx.state === "suspended") {
-      state.audioCtx.resume().catch(() => {});
-    }
-    return;
+function invertAffineMatrix(m) {
+  const det = m.a * m.d - m.b * m.c;
+  if (Math.abs(det) < 1e-9) {
+    return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
   }
-
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) {
-    logDiag("WebAudio API unavailable; exporting video track without audio muxing.", "warning");
-    return;
-  }
-
-  try {
-    state.audioCtx = new AudioCtx();
-    state.audioSourceNode = state.audioCtx.createMediaElementSource(el.sourceVideo);
-    state.audioDestNode = state.audioCtx.createMediaStreamDestination();
-    state.speakerGainNode = state.audioCtx.createGain();
-
-    state.audioSourceNode.connect(state.audioDestNode);
-    state.audioSourceNode.connect(state.speakerGainNode);
-    state.speakerGainNode.connect(state.audioCtx.destination);
-    syncSpeakerMute();
-  } catch (err) {
-    logDiag(`AudioContext setup warning: ${err.message}`, "warning");
-  }
+  const invDet = 1 / det;
+  const a = m.d * invDet;
+  const b = -m.b * invDet;
+  const c = -m.c * invDet;
+  const d = m.a * invDet;
+  const e = (m.c * m.f - m.d * m.e) * invDet;
+  const f = (m.b * m.e - m.a * m.f) * invDet;
+  return { a, b, c, d, e, f };
 }
 
-function syncSpeakerMute() {
-  if (!state.speakerGainNode || !state.audioCtx) return;
-  const shouldMute = state.isProcessing && el.muteDuringProcessCheckbox.checked;
-  state.speakerGainNode.gain.setValueAtTime(shouldMute ? 0 : 1, state.audioCtx.currentTime);
-}
-
-/* -------------------------------------------------------------------------- */
-/* 2D Affine Triangle Warping + Color Match + Feathered Blending              */
-/* -------------------------------------------------------------------------- */
-
-function computeOvalBoundingBox(ovalPts, frameW, frameH, pad = 8) {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-
-  for (const p of ovalPts) {
-    if (p.x < minX) minX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y > maxY) maxY = p.y;
-  }
-
-  const x = Math.max(0, Math.floor(minX - pad));
-  const y = Math.max(0, Math.floor(minY - pad));
-  const right = Math.min(frameW, Math.ceil(maxX + pad));
-  const bottom = Math.min(frameH, Math.ceil(maxY + pad));
-
-  return {
-    x,
-    y,
-    w: Math.max(1, right - x),
-    h: Math.max(1, bottom - y)
-  };
-}
-
-function expandTriangleVertices(p0, p1, p2, expandPx = 0.65) {
-  const cx = (p0.x + p1.x + p2.x) / 3;
-  const cy = (p0.y + p1.y + p2.y) / 3;
-
-  const push = (p) => {
-    const vx = p.x - cx;
-    const vy = p.y - cy;
-    const len = Math.hypot(vx, vy) || 1;
-    return {
-      x: p.x + (vx / len) * expandPx,
-      y: p.y + (vy / len) * expandPx
-    };
-  };
-
-  return [push(p0), push(p1), push(p2)];
-}
-
-function drawTexturedAffineTriangle(ctx, srcImg, s0, s1, s2, d0, d1, d2) {
-  const denom = s0.x * (s1.y - s2.y) + s1.x * (s2.y - s0.y) + s2.x * (s0.y - s1.y);
-  if (Math.abs(denom) < 1e-3) return;
-
-  const a = (d0.x * (s1.y - s2.y) + d1.x * (s2.y - s0.y) + d2.x * (s0.y - s1.y)) / denom;
-  const c = (d0.x * (s2.x - s1.x) + d1.x * (s0.x - s2.x) + d2.x * (s1.x - s0.x)) / denom;
-  const e =
-    (d0.x * (s1.x * s2.y - s2.x * s1.y) +
-      d1.x * (s2.x * s0.y - s0.x * s2.y) +
-      d2.x * (s0.x * s1.y - s1.x * s0.y)) /
-    denom;
-
-  const b = (d0.y * (s1.y - s2.y) + d1.y * (s2.y - s0.y) + d2.y * (s0.y - s1.y)) / denom;
-  const d = (d0.y * (s2.x - s1.x) + d1.y * (s0.x - s2.x) + d2.y * (s1.x - s0.x)) / denom;
-  const f =
-    (d0.y * (s1.x * s2.y - s2.x * s1.y) +
-      d1.y * (s2.x * s0.y - s0.x * s2.y) +
-      d2.y * (s0.x * s1.y - s1.x * s0.y)) /
-    denom;
-
-  const [e0, e1, e2] = expandTriangleVertices(d0, d1, d2, 0.65);
-
+function warpToAlignedCanvas(sourceCanvas, matrix, dstCanvas) {
+  const ctx = dstCanvas.getContext("2d", { willReadFrequently: true });
   ctx.save();
-  ctx.beginPath();
-  ctx.moveTo(e0.x, e0.y);
-  ctx.lineTo(e1.x, e1.y);
-  ctx.lineTo(e2.x, e2.y);
-  ctx.closePath();
-  ctx.clip();
-
-  ctx.setTransform(a, b, c, d, e, f);
-  ctx.drawImage(srcImg, 0, 0);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, dstCanvas.width, dstCanvas.height);
+  ctx.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(sourceCanvas, 0, 0);
   ctx.restore();
 }
 
-function warpAndBlendFaceOntoExport(frameLandmarksNorm) {
-  const frameW = originalFrameCanvas.width;
-  const frameH = originalFrameCanvas.height;
+/* -------------------------------------------------------------------------- */
+/* Source Face Reference Photos & ArcFace 512-D Averaging                     */
+/* -------------------------------------------------------------------------- */
 
-  exportCanvas.width = frameW;
-  exportCanvas.height = frameH;
-  const exportCtx = exportCanvas.getContext("2d");
-  exportCtx.drawImage(originalFrameCanvas, 0, 0);
+function cosineSimilarity(a, b) {
+  let dot = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    dot += a[i] * b[i];
+  }
+  return dot;
+}
 
-  if (!frameLandmarksNorm || !state.faceLocked || !state.targetLandmarksPx) {
+async function extractEmbeddingForCanvas(srcCanvas, keypoints) {
+  const m112 = estimateSimilarityTransform(keypoints, ARCFACE_DST_112);
+  warpToAlignedCanvas(srcCanvas, m112, align112Canvas);
+  const imgData = align112Canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, 112, 112);
+  const copyBuf = imgData.data.buffer.slice(0);
+  const { embeddingBuffer } = await callWorker("extract-embedding", { rgbaBuffer: copyBuf }, [copyBuf]);
+  return new Float32Array(embeddingBuffer);
+}
+
+async function syncSourceEmbeddingsToWorker() {
+  const valid = state.sourcePhotos.filter((p) => p.embedding instanceof Float32Array);
+  if (valid.length === 0) {
+    state.sourceIdentityReady = false;
+    el.embeddingStatus.textContent = "Identity Vector: Not extracted";
+    await callWorker("set-source-embeddings", { embeddings: [] });
+    updateButtons();
     return;
   }
 
-  const dstAllPts = normalizedToPixelPoints(frameLandmarksNorm, frameW, frameH);
-  const dstOval = FACE_OVAL_INDICES.map((idx) => dstAllPts[idx]);
-  const box = computeOvalBoundingBox(dstOval, frameW, frameH, 10);
+  const rawBuffers = valid.map((p) => p.embedding.buffer.slice(0));
+  await callWorker("set-source-embeddings", { embeddings: rawBuffers }, rawBuffers);
+  state.sourceIdentityReady = true;
+  el.embeddingStatus.textContent = `Identity Vector: Locked (${valid.length} photo${
+    valid.length > 1 ? "s" : ""
+  } averaged, 512-D)`;
+  updateButtons();
 
-  if (box.w < 12 || box.h < 12) return;
-
-  // 1. Warp every Delaunay triangle into ROI warpCanvas (box.w x box.h)
-  warpCanvas.width = box.w;
-  warpCanvas.height = box.h;
-  const warpCtx = warpCanvas.getContext("2d", { willReadFrequently: true });
-  warpCtx.clearRect(0, 0, box.w, box.h);
-
-  const srcMeshPts = MESH_VERTEX_INDICES.map((idx) => state.targetLandmarksPx[idx]);
-  const dstMeshPtsRoi = MESH_VERTEX_INDICES.map((idx) => ({
-    x: dstAllPts[idx].x - box.x,
-    y: dstAllPts[idx].y - box.y
-  }));
-
-  for (const [ia, ib, ic] of state.delaunayTriangles) {
-    drawTexturedAffineTriangle(
-      warpCtx,
-      targetFaceCanvas,
-      srcMeshPts[ia],
-      srcMeshPts[ib],
-      srcMeshPts[ic],
-      dstMeshPtsRoi[ia],
-      dstMeshPtsRoi[ib],
-      dstMeshPtsRoi[ic]
-    );
+  if (state.videoLoaded) {
+    await swapAndDisplayCurrentFrame();
   }
+}
 
-  // 2. Build feathered facial oval mask inside maskCanvas
-  const featherPx = Number(el.featherSlider.value);
-  const opacity = Number(el.opacitySlider.value) / 100;
-  const colorMatchStrength = Number(el.colorMatchSlider.value) / 100;
+async function extractAllSourceEmbeddings() {
+  if (!state.detectorReady || !state.modelsReady) return;
 
-  maskCanvas.width = box.w;
-  maskCanvas.height = box.h;
-  const maskCtx = maskCanvas.getContext("2d", { willReadFrequently: true });
-  maskCtx.clearRect(0, 0, box.w, box.h);
+  for (const photo of state.sourcePhotos) {
+    if (photo.embedding) continue;
+    try {
+      const tmp = document.createElement("canvas");
+      tmp.width = photo.width;
+      tmp.height = photo.height;
+      tmp.getContext("2d").drawImage(photo.img, 0, 0, photo.width, photo.height);
 
-  // Compute oval centroid in ROI space and inset slightly so outer edges fade inside jawline
-  let ocx = 0;
-  let ocy = 0;
-  for (const p of dstOval) {
-    ocx += p.x - box.x;
-    ocy += p.y - box.y;
-  }
-  ocx /= dstOval.length;
-  ocy /= dstOval.length;
+      const res = state.imageLandmarker.detect(tmp);
+      if (!res.faceLandmarks || res.faceLandmarks.length === 0) {
+        logMsg(`No face detected in reference photo "${photo.name}".`, "warning");
+        continue;
+      }
 
-  const insetScale = 0.91;
-  maskCtx.save();
-  if ("filter" in maskCtx) {
-    maskCtx.filter = `blur(${featherPx}px)`;
-  }
-  maskCtx.fillStyle = "#ffffff";
-  maskCtx.beginPath();
-  dstOval.forEach((p, idx) => {
-    const rx = ocx + (p.x - box.x - ocx) * insetScale;
-    const ry = ocy + (p.y - box.y - ocy) * insetScale;
-    if (idx === 0) maskCtx.moveTo(rx, ry);
-    else maskCtx.lineTo(rx, ry);
-  });
-  maskCtx.closePath();
-  maskCtx.fill();
-  maskCtx.restore();
-
-  // 3. Color / Luminance matching + feathered alpha composite in ROI pixel buffer
-  const origCtx = originalFrameCanvas.getContext("2d", { willReadFrequently: true });
-  const origRoi = origCtx.getImageData(box.x, box.y, box.w, box.h);
-  const warpRoi = warpCtx.getImageData(0, 0, box.w, box.h);
-  const maskRoi = maskCtx.getImageData(0, 0, box.w, box.h);
-
-  const origData = origRoi.data;
-  const warpData = warpRoi.data;
-  const maskData = maskRoi.data;
-
-  // Estimate mean RGB on the inner core of the face (mask alpha > 180)
-  let sumOr = 0, sumOg = 0, sumOb = 0;
-  let sumWr = 0, sumWg = 0, sumWb = 0;
-  let sampleCount = 0;
-
-  const totalPixels = box.w * box.h;
-  for (let i = 0; i < totalPixels; i += 3) {
-    const p = i * 4;
-    if (maskData[p + 3] > 180 && warpData[p + 3] > 200) {
-      sumOr += origData[p];
-      sumOg += origData[p + 1];
-      sumOb += origData[p + 2];
-      sumWr += warpData[p];
-      sumWg += warpData[p + 1];
-      sumWb += warpData[p + 2];
-      sampleCount += 1;
+      const kps = extract5KeypointsPx(res.faceLandmarks[0], photo.width, photo.height);
+      photo.embedding = await extractEmbeddingForCanvas(tmp, kps);
+      logMsg(`Extracted 512-D ArcFace embedding from "${photo.name}".`, "success");
+    } catch (err) {
+      logMsg(`Embedding failed for "${photo.name}": ${err.message}`, "error");
     }
   }
 
-  let gainR = 1;
-  let gainG = 1;
-  let gainB = 1;
-  if (sampleCount > 20 && colorMatchStrength > 0.01) {
-    const meanOr = sumOr / sampleCount;
-    const meanOg = sumOg / sampleCount;
-    const meanOb = sumOb / sampleCount;
-    const meanWr = Math.max(12, sumWr / sampleCount);
-    const meanWg = Math.max(12, sumWg / sampleCount);
-    const meanWb = Math.max(12, sumWb / sampleCount);
+  await syncSourceEmbeddingsToWorker();
+}
 
-    const rawGainR = Math.min(1.65, Math.max(0.55, meanOr / meanWr));
-    const rawGainG = Math.min(1.65, Math.max(0.55, meanOg / meanWg));
-    const rawGainB = Math.min(1.65, Math.max(0.55, meanOb / meanWb));
+function renderSourceThumbnails() {
+  el.sourceThumbs.innerHTML = "";
+  el.sourceThumbs.classList.toggle("hidden", state.sourcePhotos.length === 0);
 
-    gainR = 1 + (rawGainR - 1) * colorMatchStrength;
-    gainG = 1 + (rawGainG - 1) * colorMatchStrength;
-    gainB = 1 + (rawGainB - 1) * colorMatchStrength;
+  state.sourcePhotos.forEach((photo) => {
+    const chip = document.createElement("div");
+    chip.className = "src-thumb-chip";
+
+    const img = document.createElement("img");
+    img.src = photo.url;
+    img.alt = photo.name;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "src-remove-btn";
+    btn.textContent = "×";
+    btn.title = "Remove reference photo";
+    btn.addEventListener("click", async () => {
+      URL.revokeObjectURL(photo.url);
+      state.sourcePhotos = state.sourcePhotos.filter((p) => p.id !== photo.id);
+      renderSourceThumbnails();
+      if (state.modelsReady) {
+        await syncSourceEmbeddingsToWorker();
+      }
+    });
+
+    chip.append(img, btn);
+    el.sourceThumbs.appendChild(chip);
+  });
+}
+
+async function handleSourcePhotoFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f.type.startsWith("image/"));
+  if (files.length === 0) return;
+
+  for (const file of files) {
+    const url = URL.createObjectURL(file);
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = url;
+    }).catch(() => null);
+
+    if (!img) {
+      URL.revokeObjectURL(url);
+      continue;
+    }
+
+    const scale = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+    state.sourcePhotos.push({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: file.name,
+      url,
+      img,
+      width: Math.max(1, Math.round(img.naturalWidth * scale)),
+      height: Math.max(1, Math.round(img.naturalHeight * scale)),
+      embedding: null
+    });
   }
 
-  // Blend color-matched warped face onto original ROI using feathered mask
-  for (let i = 0; i < totalPixels; i += 1) {
-    const p = i * 4;
-    const warpAlpha = warpData[p + 3] / 255;
-    if (warpAlpha <= 0.01) continue;
-
-    const maskAlpha = maskData[p + 3] / 255;
-    const alpha = maskAlpha * warpAlpha * opacity;
-    if (alpha <= 0.004) continue;
-
-    const wr = Math.min(255, warpData[p] * gainR);
-    const wg = Math.min(255, warpData[p + 1] * gainG);
-    const wb = Math.min(255, warpData[p + 2] * gainB);
-
-    const inv = 1 - alpha;
-    origData[p] = Math.round(wr * alpha + origData[p] * inv);
-    origData[p + 1] = Math.round(wg * alpha + origData[p + 1] * inv);
-    origData[p + 2] = Math.round(wb * alpha + origData[p + 2] * inv);
-    origData[p + 3] = 255;
+  renderSourceThumbnails();
+  if (state.detectorReady && state.modelsReady) {
+    await extractAllSourceEmbeddings();
+  } else {
+    el.embeddingStatus.textContent = "Photos queued — load ONNX models to extract 512-D embeddings.";
   }
-
-  exportCtx.putImageData(origRoi, box.x, box.y);
 }
 
 /* -------------------------------------------------------------------------- */
-/* Live Viewport Rendering (Side-by-Side / Split / Swapped Only)              */
+/* Color Transfer, Feathered Mask & Unsharp Detail Enhancement                */
 /* -------------------------------------------------------------------------- */
 
-function renderPreviewViewport() {
+function harmonizeAndSharpen128(orig128Data, swapped128Data) {
+  const applyColor = el.colorTransferToggle.checked;
+  const applySharpen = el.sharpenToggle.checked;
+  const total = 128 * 128;
+
+  if (applyColor) {
+    // Compute RGB mean/std in inner face core (x in [24..104], y in [24..108])
+    let oR = 0, oG = 0, oB = 0;
+    let sR = 0, sG = 0, sB = 0;
+    let cnt = 0;
+
+    for (let y = 24; y < 108; y += 2) {
+      for (let x = 24; x < 104; x += 2) {
+        const p = (y * 128 + x) * 4;
+        oR += orig128Data[p];
+        oG += orig128Data[p + 1];
+        oB += orig128Data[p + 2];
+        sR += swapped128Data[p];
+        sG += swapped128Data[p + 1];
+        sB += swapped128Data[p + 2];
+        cnt += 1;
+      }
+    }
+
+    const meanOR = oR / cnt, meanOG = oG / cnt, meanOB = oB / cnt;
+    const meanSR = sR / cnt, meanSG = sG / cnt, meanSB = sB / cnt;
+
+    let vOR = 0, vOG = 0, vOB = 0;
+    let vSR = 0, vSG = 0, vSB = 0;
+
+    for (let y = 24; y < 108; y += 2) {
+      for (let x = 24; x < 104; x += 2) {
+        const p = (y * 128 + x) * 4;
+        vOR += (orig128Data[p] - meanOR) ** 2;
+        vOG += (orig128Data[p + 1] - meanOG) ** 2;
+        vOB += (orig128Data[p + 2] - meanOB) ** 2;
+        vSR += (swapped128Data[p] - meanSR) ** 2;
+        vSG += (swapped128Data[p + 1] - meanSG) ** 2;
+        vSB += (swapped128Data[p + 2] - meanSB) ** 2;
+      }
+    }
+
+    const scaleR = Math.min(1.45, Math.max(0.65, Math.sqrt(vOR / cnt) / Math.max(8, Math.sqrt(vSR / cnt))));
+    const scaleG = Math.min(1.45, Math.max(0.65, Math.sqrt(vOG / cnt) / Math.max(8, Math.sqrt(vSG / cnt))));
+    const scaleB = Math.min(1.45, Math.max(0.65, Math.sqrt(vOB / cnt) / Math.max(8, Math.sqrt(vSB / cnt))));
+
+    for (let i = 0; i < total; i += 1) {
+      const p = i * 4;
+      const r = (swapped128Data[p] - meanSR) * scaleR + meanOR;
+      const g = (swapped128Data[p + 1] - meanSG) * scaleG + meanOG;
+      const b = (swapped128Data[p + 2] - meanSB) * scaleB + meanOB;
+
+      // Blend 80% transferred tone + 20% original generator chromaticity for natural look
+      swapped128Data[p] = Math.round(Math.min(255, Math.max(0, r * 0.8 + swapped128Data[p] * 0.2)));
+      swapped128Data[p + 1] = Math.round(Math.min(255, Math.max(0, g * 0.8 + swapped128Data[p + 1] * 0.2)));
+      swapped128Data[p + 2] = Math.round(Math.min(255, Math.max(0, b * 0.8 + swapped128Data[p + 2] * 0.2)));
+    }
+  }
+
+  if (applySharpen) {
+    // Fast 3x3 unsharp kernel (amount = 0.28)
+    const copy = new Uint8ClampedArray(swapped128Data);
+    const amt = 0.28;
+    for (let y = 1; y < 127; y += 1) {
+      for (let x = 1; x < 127; x += 1) {
+        const idx = (y * 128 + x) * 4;
+        for (let c = 0; c < 3; c += 1) {
+          const center = copy[idx + c];
+          const avgNeighbor =
+            (copy[idx - 4 + c] +
+              copy[idx + 4 + c] +
+              copy[idx - 512 + c] +
+              copy[idx + 512 + c]) *
+            0.25;
+          const sharpened = center + amt * (center - avgNeighbor);
+          swapped128Data[idx + c] = Math.round(Math.min(255, Math.max(0, sharpened)));
+        }
+      }
+    }
+  }
+}
+
+function buildFeathered128Mask() {
+  const blurPx = Number(el.maskBlurSlider.value);
+  const paddingPct = Number(el.maskPaddingSlider.value) / 100;
+  const opacity = Number(el.opacitySlider.value) / 100;
+
+  const ctx = mask128Canvas.getContext("2d", { willReadFrequently: true });
+  ctx.clearRect(0, 0, 128, 128);
+
+  const margin = Math.max(4, Math.round(14 - paddingPct * 40));
+  const rx = Math.max(20, 64 - margin);
+  const ry = Math.max(24, 64 - margin * 0.82);
+
+  ctx.save();
+  if ("filter" in ctx) {
+    ctx.filter = `blur(${Math.max(1, Math.round(blurPx * 0.55))}px)`;
+  }
+  ctx.globalAlpha = opacity;
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.ellipse(64, 65, rx, ry, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Multi-Face Target Clustering & Frame Swapping                              */
+/* -------------------------------------------------------------------------- */
+
+function smoothKeypoints(prev, next, alpha) {
+  if (!prev || alpha <= 0.01) return next;
+  const keep = alpha;
+  const take = 1 - keep;
+  return next.map((p, i) => ({
+    x: prev[i].x * keep + p.x * take,
+    y: prev[i].y * keep + p.y * take
+  }));
+}
+
+async function detectFrameFacesWithHold(sourceCanvas) {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  state.monotonicTsMs += 33;
+
+  let detectedList = [];
+  try {
+    const res = state.videoLandmarker.detectForVideo(sourceCanvas, state.monotonicTsMs);
+    if (res.faceLandmarks && res.faceLandmarks.length > 0) {
+      detectedList = res.faceLandmarks.map((lms) => extract5KeypointsPx(lms, w, h));
+    }
+  } catch (err) {
+    logMsg(`Video keypoint detection warning: ${err.message}`, "warning");
+  }
+
+  const smoothFactor = Number(el.smoothingSlider.value) / 100;
+  const holdEnabled = el.occlusionHoldToggle.checked;
+  const activeFaces = [];
+  let heldFramesThisTick = 0;
+
+  if (detectedList.length > 0) {
+    detectedList.forEach((kps, idx) => {
+      const prev = state.trackHoldMap.get(idx);
+      const smoothed = smoothKeypoints(prev?.keypoints, kps, smoothFactor);
+      state.trackHoldMap.set(idx, { keypoints: smoothed, missed: 0 });
+      activeFaces.push(smoothed);
+    });
+    // Trim extra stale slots
+    for (const key of state.trackHoldMap.keys()) {
+      if (key >= detectedList.length) state.trackHoldMap.delete(key);
+    }
+  } else if (holdEnabled) {
+    for (const [idx, entry] of state.trackHoldMap.entries()) {
+      entry.missed += 1;
+      if (entry.missed <= MAX_OCCLUSION_HOLD_FRAMES && entry.keypoints) {
+        activeFaces.push(entry.keypoints);
+        heldFramesThisTick += 1;
+      } else {
+        state.trackHoldMap.delete(idx);
+      }
+    }
+  } else {
+    state.trackHoldMap.clear();
+  }
+
+  return { activeFaces, held: heldFramesThisTick > 0 };
+}
+
+async function shouldSwapFace(sourceCanvas, keypoints) {
+  if (state.selectedClusterId === -1 || state.faceClusters.length === 0) {
+    return true;
+  }
+  const targetCluster = state.faceClusters.find((c) => c.id === state.selectedClusterId);
+  if (!targetCluster) return true;
+
+  try {
+    const emb = await extractEmbeddingForCanvas(sourceCanvas, keypoints);
+    const sim = cosineSimilarity(emb, targetCluster.embedding);
+    return sim >= 0.32;
+  } catch {
+    return true;
+  }
+}
+
+async function processFrameIntoExportCanvas() {
+  const w = originalFrameCanvas.width;
+  const h = originalFrameCanvas.height;
+
+  exportCanvas.width = w;
+  exportCanvas.height = h;
+  const outCtx = exportCanvas.getContext("2d");
+  outCtx.drawImage(originalFrameCanvas, 0, 0);
+
+  if (!state.detectorReady) return { held: false };
+
+  const { activeFaces, held } = await detectFrameFacesWithHold(originalFrameCanvas);
+  if (!state.modelsReady || !state.sourceIdentityReady || activeFaces.length === 0) {
+    return { held };
+  }
+
+  buildFeathered128Mask();
+
+  for (const keypoints of activeFaces) {
+    const match = await shouldSwapFace(originalFrameCanvas, keypoints);
+    if (!match) continue;
+
+    // 1. Align target face onto 128x128 template via Umeyama similarity transform
+    const m128 = estimateSimilarityTransform(keypoints, INSWAPPER_DST_128);
+    warpToAlignedCanvas(originalFrameCanvas, m128, align128Canvas);
+
+    const alignCtx = align128Canvas.getContext("2d", { willReadFrequently: true });
+    const orig128ImgData = alignCtx.getImageData(0, 0, 128, 128);
+    const transferBuf = orig128ImgData.data.buffer.slice(0);
+
+    // 2. Run inswapper_128.onnx inside Web Worker
+    const { rgbaBuffer } = await callWorker("swap-face", { rgbaBuffer: transferBuf }, [transferBuf]);
+    const swappedBytes = new Uint8ClampedArray(rgbaBuffer);
+
+    // 3. Harmonize lighting/color + optional sharpening on 128x128 patch
+    harmonizeAndSharpen128(orig128ImgData.data, swappedBytes);
+
+    const swpCtx = swapped128Canvas.getContext("2d", { willReadFrequently: true });
+    swpCtx.putImageData(new ImageData(swappedBytes, 128, 128), 0, 0);
+
+    // Apply feathered elliptical mask onto sharp128Canvas
+    const sCtx = sharp128Canvas.getContext("2d");
+    sCtx.clearRect(0, 0, 128, 128);
+    sCtx.drawImage(swapped128Canvas, 0, 0);
+    sCtx.globalCompositeOperation = "destination-in";
+    sCtx.drawImage(mask128Canvas, 0, 0);
+    sCtx.globalCompositeOperation = "source-over";
+
+    // 4. Inverse-warp 128x128 feathered swapped face back onto full-res frame
+    const invM = invertAffineMatrix(m128);
+    outCtx.save();
+    outCtx.setTransform(invM.a, invM.b, invM.c, invM.d, invM.e, invM.f);
+    outCtx.imageSmoothingEnabled = true;
+    outCtx.imageSmoothingQuality = "high";
+    outCtx.drawImage(sharp128Canvas, 0, 0);
+    outCtx.restore();
+  }
+
+  return { held };
+}
+
+function renderViewportDisplay() {
   if (!originalFrameCanvas.width || !exportCanvas.width) return;
 
   const w = exportCanvas.width;
   const h = exportCanvas.height;
-  const preview = el.previewCanvas;
-  const ctx = preview.getContext("2d");
+  const vp = el.viewportCanvas;
+  const ctx = vp.getContext("2d");
 
-  el.viewportEmptyState.classList.add("hidden");
-  preview.classList.remove("hidden");
-  el.splitOverlay.classList.toggle("hidden", state.viewMode !== "split");
+  el.viewportPlaceholder.classList.add("hidden");
+  vp.classList.remove("hidden");
+  el.splitSliderOverlay.classList.toggle("hidden", state.viewMode !== "split");
 
   if (state.viewMode === "side-by-side") {
-    preview.width = w * 2;
-    preview.height = h;
+    vp.width = w * 2;
+    vp.height = h;
     ctx.drawImage(originalFrameCanvas, 0, 0);
     ctx.drawImage(exportCanvas, w, 0);
-
-    // Subtle divider & labels
-    ctx.fillStyle = "rgba(6, 182, 212, 0.8)";
+    ctx.fillStyle = "#22d3ee";
     ctx.fillRect(w - 1, 0, 2, h);
-
-    const badgeH = Math.max(24, Math.round(h * 0.055));
-    const fontSize = Math.max(12, Math.round(badgeH * 0.55));
-    ctx.font = `700 ${fontSize}px Inter, sans-serif`;
-
-    ctx.fillStyle = "rgba(6, 9, 17, 0.72)";
-    ctx.fillRect(12, 12, 102, badgeH);
-    ctx.fillRect(w + 12, 12, 102, badgeH);
-
-    ctx.fillStyle = "#94a3b8";
-    ctx.fillText("ORIGINAL", 22, 12 + badgeH * 0.68);
-    ctx.fillStyle = "#67e8f9";
-    ctx.fillText("SWAPPED", w + 22, 12 + badgeH * 0.68);
   } else if (state.viewMode === "split") {
-    preview.width = w;
-    preview.height = h;
+    vp.width = w;
+    vp.height = h;
     ctx.drawImage(exportCanvas, 0, 0);
 
     const splitX = Math.round((state.splitPercent / 100) * w);
@@ -952,472 +984,922 @@ function renderPreviewViewport() {
     ctx.restore();
 
     ctx.fillStyle = "#22d3ee";
-    ctx.fillRect(splitX - 1.5, 0, 3, h);
+    ctx.fillRect(splitX - 1, 0, 2, h);
+    el.splitLineVisual.style.left = `${state.splitPercent}%`;
   } else {
-    preview.width = w;
-    preview.height = h;
+    vp.width = w;
+    vp.height = h;
     ctx.drawImage(exportCanvas, 0, 0);
   }
 }
 
-/* -------------------------------------------------------------------------- */
-/* Landmark Stabilization & Frame-by-Frame Tracking                           */
-/* -------------------------------------------------------------------------- */
-
-function smoothLandmarks(prev, next, smoothFactor) {
-  if (!prev || smoothFactor <= 0.01) return next;
-  const keep = smoothFactor;
-  const update = 1 - keep;
-  return next.map((pt, i) => ({
-    x: prev[i].x * keep + pt.x * update,
-    y: prev[i].y * keep + pt.y * update,
-    z: (prev[i].z || 0) * keep + (pt.z || 0) * update
-  }));
-}
-
-function detectAndProcessCurrentVideoFrame() {
-  const vw = el.sourceVideo.videoWidth;
-  const vh = el.sourceVideo.videoHeight;
-  if (!vw || !vh) return { held: false };
+async function swapAndDisplayCurrentFrame() {
+  if (!state.videoLoaded || !el.hiddenSourceVideo.videoWidth) return;
+  const vw = el.hiddenSourceVideo.videoWidth;
+  const vh = el.hiddenSourceVideo.videoHeight;
 
   originalFrameCanvas.width = vw;
   originalFrameCanvas.height = vh;
-  const origCtx = originalFrameCanvas.getContext("2d", { willReadFrequently: true });
-  origCtx.drawImage(el.sourceVideo, 0, 0, vw, vh);
+  originalFrameCanvas.getContext("2d").drawImage(el.hiddenSourceVideo, 0, 0, vw, vh);
 
-  // Strictly monotonic timestamp required by MediaPipe detectForVideo
-  state.monotonicVideoTsMs += 33;
+  await processFrameIntoExportCanvas();
+  renderViewportDisplay();
+}
 
-  let activeLandmarks = null;
-  let held = false;
+/* -------------------------------------------------------------------------- */
+/* Multi-Face Video Scanner                                                   */
+/* -------------------------------------------------------------------------- */
+
+function renderFaceSelectorStrip() {
+  el.faceStrip.innerHTML = "";
+  el.faceStrip.appendChild(el.swapAllChip);
+  el.swapAllChip.classList.toggle("active", state.selectedClusterId === -1);
+
+  state.faceClusters.forEach((cluster, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `face-target-card ${state.selectedClusterId === cluster.id ? "active" : ""}`;
+
+    const img = document.createElement("img");
+    img.src = cluster.thumbUrl;
+    img.alt = `Person #${idx + 1}`;
+
+    const lbl = document.createElement("span");
+    lbl.className = "face-label";
+    lbl.textContent = `Person #${idx + 1}`;
+
+    btn.append(img, lbl);
+    btn.addEventListener("click", async () => {
+      state.selectedClusterId = cluster.id;
+      renderFaceSelectorStrip();
+      if (!state.isRendering && state.videoLoaded) {
+        await swapAndDisplayCurrentFrame();
+      }
+    });
+    el.faceStrip.appendChild(btn);
+  });
+}
+
+async function scanVideoFaces() {
+  if (!state.detectorReady || !state.modelsReady || !state.videoLoaded || state.isRendering) return;
+
+  el.scanFacesBtn.disabled = true;
+  el.scanFacesBtn.textContent = "Scanning...";
+  logMsg("Scanning video timeline to identify unique target faces...", "info");
+
+  const prevTime = el.hiddenSourceVideo.currentTime;
+  el.hiddenSourceVideo.pause();
+
+  state.faceClusters.forEach((c) => URL.revokeObjectURL(c.thumbUrl));
+  state.faceClusters = [];
+  state.selectedClusterId = -1;
+
+  const duration = el.hiddenSourceVideo.duration || 1;
+  const sampleCount = Math.min(8, Math.max(3, Math.floor(duration)));
+  const scanCanvas = document.createElement("canvas");
+  const vw = el.hiddenSourceVideo.videoWidth;
+  const vh = el.hiddenSourceVideo.videoHeight;
+  scanCanvas.width = vw;
+  scanCanvas.height = vh;
+  const scanCtx = scanCanvas.getContext("2d");
 
   try {
-    const res = state.videoLandmarker.detectForVideo(
-      originalFrameCanvas,
-      state.monotonicVideoTsMs
-    );
+    for (let s = 0; s < sampleCount; s += 1) {
+      const targetTime = Math.min(duration - 0.05, (duration * (s + 0.5)) / sampleCount);
+      await seekVideo(el.hiddenSourceVideo, targetTime);
+      scanCtx.drawImage(el.hiddenSourceVideo, 0, 0, vw, vh);
 
-    if (res.faceLandmarks && res.faceLandmarks.length > 0) {
-      const detected = res.faceLandmarks[0];
-      const smoothFactor = Number(el.smoothingSlider.value) / 100;
-      activeLandmarks = smoothLandmarks(state.lastValidLandmarks, detected, smoothFactor);
-      state.lastValidLandmarks = activeLandmarks;
-      state.missedFrames = 0;
-    } else {
-      state.missedFrames += 1;
-      if (state.missedFrames <= MAX_MISSED_FRAMES && state.lastValidLandmarks) {
-        activeLandmarks = state.lastValidLandmarks;
-        held = true;
-      } else {
-        state.lastValidLandmarks = null;
+      const res = state.imageLandmarker.detect(scanCanvas);
+      if (!res.faceLandmarks) continue;
+
+      for (const lms of res.faceLandmarks) {
+        const kps = extract5KeypointsPx(lms, vw, vh);
+        const emb = await extractEmbeddingForCanvas(scanCanvas, kps);
+
+        const existing = state.faceClusters.find((c) => cosineSimilarity(c.embedding, emb) >= 0.42);
+        if (!existing) {
+          const box = computeFaceBoundingBox(kps, vw, vh);
+          const thumbCanvas = document.createElement("canvas");
+          thumbCanvas.width = 96;
+          thumbCanvas.height = 96;
+          thumbCanvas.getContext("2d").drawImage(scanCanvas, box.x, box.y, box.w, box.h, 0, 0, 96, 96);
+          const thumbBlob = await new Promise((r) => thumbCanvas.toBlob(r, "image/jpeg", 0.9));
+          state.faceClusters.push({
+            id: state.faceClusters.length + 1,
+            thumbUrl: URL.createObjectURL(thumbBlob),
+            embedding: emb
+          });
+        }
       }
     }
+
+    logMsg(`Video scan complete: found ${state.faceClusters.length} unique face(s).`, "success");
+    renderFaceSelectorStrip();
   } catch (err) {
-    state.missedFrames += 1;
-    if (state.missedFrames <= MAX_MISSED_FRAMES && state.lastValidLandmarks) {
-      activeLandmarks = state.lastValidLandmarks;
-      held = true;
-    }
-    logDiag(`Frame landmark inference warning: ${err.message}`, "warning");
+    logMsg(`Face scan warning: ${err.message}`, "warning");
+  } finally {
+    await seekVideo(el.hiddenSourceVideo, prevTime);
+    el.scanFacesBtn.textContent = "Scan Video Faces";
+    updateButtons();
   }
-
-  warpAndBlendFaceOntoExport(activeLandmarks);
-  renderPreviewViewport();
-  return { held };
-}
-
-function previewSingleFrame() {
-  if (!state.engineReady || !state.videoLoaded || !state.faceLocked) return;
-  el.sourceVideo.pause();
-  detectAndProcessCurrentVideoFrame();
-  logDiag(`Previewed frame at ${el.sourceVideo.currentTime.toFixed(2)}s.`, "info");
 }
 
 /* -------------------------------------------------------------------------- */
-/* Full Video Processing, Audio Muxing & MediaRecorder Export                 */
+/* Video Loading & Probe                                                      */
 /* -------------------------------------------------------------------------- */
 
-function selectBestRecorderMime() {
-  const candidates = [
-    { mime: "video/webm;codecs=vp9,opus", ext: "webm" },
-    { mime: "video/webm;codecs=vp8,opus", ext: "webm" },
-    { mime: "video/webm;codecs=vp9", ext: "webm" },
-    { mime: "video/webm;codecs=vp8", ext: "webm" },
-    { mime: "video/webm", ext: "webm" },
-    { mime: "video/mp4;codecs=avc1,mp4a.40.2", ext: "mp4" },
-    { mime: "video/mp4", ext: "mp4" }
-  ];
-
-  if (typeof MediaRecorder === "undefined") {
-    throw new Error("MediaRecorder API is not supported in this browser.");
-  }
-
-  for (const cand of candidates) {
-    if (MediaRecorder.isTypeSupported(cand.mime)) {
-      return cand;
-    }
-  }
-  return { mime: "", ext: "webm" };
-}
-
-function seekVideoToStart() {
+function seekVideo(videoEl, timeSec) {
   return new Promise((resolve) => {
-    if (Math.abs(el.sourceVideo.currentTime) < 0.02) {
+    if (Math.abs(videoEl.currentTime - timeSec) < 0.015) {
       resolve();
       return;
     }
     const onSeeked = () => {
-      el.sourceVideo.removeEventListener("seeked", onSeeked);
+      videoEl.removeEventListener("seeked", onSeeked);
       resolve();
     };
-    el.sourceVideo.addEventListener("seeked", onSeeked);
-    el.sourceVideo.currentTime = 0;
+    videoEl.addEventListener("seeked", onSeeked);
+    videoEl.currentTime = timeSec;
   });
 }
 
-let activeRecorder = null;
-let activeCancelHandler = null;
+async function probeMp4Metadata(file) {
+  try {
+    const { default: MP4Box } = await import(MP4BOX_CDN);
+    const mp4file = MP4Box.createFile();
+    const headChunk = await file.slice(0, Math.min(file.size, 8 * 1024 * 1024)).arrayBuffer();
+    headChunk.fileStart = 0;
 
-function stopVideoProcessing(cancelled = true) {
-  state.cancelRequested = cancelled;
-  if (activeCancelHandler) {
-    activeCancelHandler(cancelled);
+    return await new Promise((resolve) => {
+      let done = false;
+      mp4file.onReady = (info) => {
+        if (done) return;
+        done = true;
+        const vt = info.videoTracks?.[0];
+        if (!vt) {
+          resolve(null);
+          return;
+        }
+        const durSec = vt.duration / (vt.timescale || 1);
+        const fps = vt.nb_samples && durSec > 0 ? Math.round(vt.nb_samples / durSec) : 30;
+        resolve({
+          codec: vt.codec || "avc1",
+          fps: Math.max(1, Math.min(120, fps))
+        });
+      };
+      mp4file.onError = () => {
+        if (!done) { done = true; resolve(null); }
+      };
+      mp4file.appendBuffer(headChunk);
+      setTimeout(() => { if (!done) { done = true; resolve(null); } }, 1200);
+    });
+  } catch {
+    return null;
   }
 }
 
-async function startFullVideoSwap() {
-  if (!state.engineReady || !state.videoLoaded || !state.faceLocked || state.isProcessing) {
+async function handleTargetVideoFile(file) {
+  if (!file) return;
+  if (state.isRendering) return;
+
+  if (state.videoUrl) URL.revokeObjectURL(state.videoUrl);
+  state.videoFile = file;
+  state.videoUrl = URL.createObjectURL(file);
+  state.videoLoaded = false;
+  state.trackHoldMap.clear();
+
+  el.hiddenSourceVideo.src = state.videoUrl;
+  el.hiddenSourceVideo.load();
+  el.videoDzEmpty.classList.add("hidden");
+  el.hiddenSourceVideo.classList.remove("hidden");
+
+  const mp4Info = await probeMp4Metadata(file);
+  if (mp4Info) {
+    state.videoMeta.fps = mp4Info.fps;
+    state.videoMeta.codec = mp4Info.codec;
+    el.specFps.textContent = `${mp4Info.fps} fps`;
+    el.specCodec.textContent = mp4Info.codec;
+  } else {
+    state.videoMeta.fps = 30;
+    state.videoMeta.codec = file.type || "container";
+    el.specFps.textContent = "~30 fps";
+    el.specCodec.textContent = file.type ? file.type.split("/")[1] : "video";
+  }
+
+  logMsg(`Loaded target video "${file.name}" (${(file.size / (1024 * 1024)).toFixed(2)} MB).`, "info");
+}
+
+/* -------------------------------------------------------------------------- */
+/* Hardware-Accelerated WebCodecs + mp4box + mp4-muxer Pipeline               */
+/* -------------------------------------------------------------------------- */
+
+async function demuxMp4WithMp4Box(file) {
+  const mp4Mod = await import(MP4BOX_CDN);
+  const MP4Box = mp4Mod.default || mp4Mod;
+  const DataStream = mp4Mod.DataStream || MP4Box.DataStream;
+
+  const buffer = await file.arrayBuffer();
+  buffer.fileStart = 0;
+
+  return new Promise((resolve, reject) => {
+    const mp4file = MP4Box.createFile();
+    let videoTrack = null;
+    let audioTrack = null;
+    const videoSamples = [];
+    const audioSamples = [];
+
+    mp4file.onError = (e) => reject(new Error(`MP4Box demux error: ${e}`));
+
+    mp4file.onReady = (info) => {
+      videoTrack = info.videoTracks?.[0] || null;
+      audioTrack = info.audioTracks?.[0] || null;
+
+      if (!videoTrack) {
+        reject(new Error("No video track found in MP4 container."));
+        return;
+      }
+
+      mp4file.setExtractionOptions(videoTrack.id, "video", { nbSamples: 1000000 });
+      if (audioTrack) {
+        mp4file.setExtractionOptions(audioTrack.id, "audio", { nbSamples: 1000000 });
+      }
+      mp4file.start();
+    };
+
+    mp4file.onSamples = (id, user, samples) => {
+      if (videoTrack && id === videoTrack.id) {
+        videoSamples.push(...samples);
+      } else if (audioTrack && id === audioTrack.id) {
+        audioSamples.push(...samples);
+      }
+    };
+
+    mp4file.appendBuffer(buffer);
+    mp4file.flush();
+
+    if (!videoTrack || videoSamples.length === 0) {
+      reject(new Error("MP4Box could not extract video samples."));
+      return;
+    }
+
+    let videoDescription = undefined;
+    const vTrak = mp4file.getTrackById(videoTrack.id);
+    for (const entry of vTrak.mdia.minf.stbl.stsd.entries) {
+      const box = entry.avcC || entry.hvcC || entry.vpcC || entry.av1C;
+      if (box && DataStream) {
+        const stream = new DataStream(undefined, 0, DataStream.BIG_ENDIAN);
+        box.write(stream);
+        videoDescription = new Uint8Array(stream.buffer, 8);
+        break;
+      }
+    }
+
+    // Extract AAC AudioSpecificConfig from esds if present
+    let audioDescription = undefined;
+    if (audioTrack) {
+      try {
+        const aTrak = mp4file.getTrackById(audioTrack.id);
+        for (const entry of aTrak.mdia.minf.stbl.stsd.entries) {
+          if (entry.esds?.esd?.descs?.[0]?.descs?.[0]?.data) {
+            audioDescription = new Uint8Array(entry.esds.esd.descs[0].descs[0].data);
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+
+    resolve({
+      videoTrack,
+      audioTrack,
+      videoDescription,
+      audioDescription,
+      videoSamples,
+      audioSamples
+    });
+  });
+}
+
+async function renderWithWebCodecsMp4() {
+  if (typeof VideoDecoder === "undefined" || typeof VideoEncoder === "undefined") {
+    throw new Error("WebCodecs VideoDecoder/VideoEncoder not available.");
+  }
+
+  const demuxed = await demuxMp4WithMp4Box(state.videoFile);
+  const { videoTrack, audioTrack, videoDescription, audioDescription, videoSamples, audioSamples } = demuxed;
+
+  const width = videoTrack.video.width || state.videoMeta.width;
+  const height = videoTrack.video.height || state.videoMeta.height;
+  const decoderConfig = {
+    codec: videoTrack.codec,
+    codedWidth: width,
+    codedHeight: height
+  };
+  if (videoDescription) decoderConfig.description = videoDescription;
+
+  const decSupport = await VideoDecoder.isConfigSupported(decoderConfig);
+  if (!decSupport.supported) {
+    throw new Error(`WebCodecs VideoDecoder does not support codec '${videoTrack.codec}'.`);
+  }
+
+  const encCodec = width * height > 2073600 ? "avc1.640033" : "avc1.640028";
+  const encSupport = await VideoEncoder.isConfigSupported({
+    codec: encCodec,
+    width,
+    height,
+    bitrate: 8_000_000,
+    framerate: state.videoMeta.fps || 30
+  });
+  if (!encSupport.supported) {
+    throw new Error("WebCodecs H.264 VideoEncoder configuration unsupported.");
+  }
+
+  const { Muxer, ArrayBufferTarget } = await import(MP4MUXER_CDN);
+
+  const canMuxAac =
+    audioTrack &&
+    audioSamples.length > 0 &&
+    /^mp4a/i.test(audioTrack.codec || "") &&
+    audioTrack.audio;
+
+  const muxerOptions = {
+    target: new ArrayBufferTarget(),
+    video: {
+      codec: "avc",
+      width,
+      height
+    },
+    fastStart: "in-memory",
+    firstTimestampBehavior: "offset"
+  };
+
+  if (canMuxAac) {
+    muxerOptions.audio = {
+      codec: "aac",
+      numberOfChannels: audioTrack.audio.channel_count || 2,
+      sampleRate: audioTrack.audio.sample_rate || 44100
+    };
+  }
+
+  const muxer = new Muxer(muxerOptions);
+  el.pipelineModeText.textContent = "Pipeline: WebCodecs (Zero-Drop H.264 MP4)";
+  logMsg(
+    `WebCodecs MP4 pipeline active (${videoSamples.length} frames, ${width}x${height}${
+      canMuxAac ? ", lossless AAC audio" : ""
+    }).`,
+    "info"
+  );
+
+  const totalFrames = videoSamples.length;
+  let processedFrames = 0;
+  let heldFrames = 0;
+  const startMs = performance.now();
+
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => {
+      muxer.addVideoChunk(chunk, meta);
+    },
+    error: (err) => {
+      logMsg(`VideoEncoder error: ${err.message}`, "error");
+    }
+  });
+
+  encoder.configure({
+    codec: encCodec,
+    width,
+    height,
+    bitrate: 8_000_000,
+    framerate: state.videoMeta.fps || 30
+  });
+
+  // Serialized frame processing queue to guarantee presentation order + Zero-OOM backpressure
+  let frameQueueChain = Promise.resolve();
+  let queuedFrames = 0;
+
+  const decoder = new VideoDecoder({
+    output: (videoFrame) => {
+      queuedFrames += 1;
+      frameQueueChain = frameQueueChain
+        .then(async () => {
+          try {
+            if (state.cancelRenderRequested) return;
+
+            const fw = videoFrame.displayWidth || width;
+            const fh = videoFrame.displayHeight || height;
+
+            originalFrameCanvas.width = fw;
+            originalFrameCanvas.height = fh;
+            originalFrameCanvas.getContext("2d").drawImage(videoFrame, 0, 0, fw, fh);
+
+            const frameTimestamp = videoFrame.timestamp;
+            const frameDuration = videoFrame.duration || Math.round(1_000_000 / (state.videoMeta.fps || 30));
+
+            // Immediately close decoded VideoFrame before heavy neural work
+            videoFrame.close();
+
+            const { held } = await processFrameIntoExportCanvas();
+            processedFrames += 1;
+            if (held) heldFrames += 1;
+
+            if (processedFrames % 2 === 0 || processedFrames === totalFrames) {
+              renderViewportDisplay();
+            }
+
+            while (encoder.encodeQueueSize >= 6 && !state.cancelRenderRequested) {
+              await new Promise((r) => setTimeout(r, 8));
+            }
+
+            const outFrame = new VideoFrame(exportCanvas, {
+              timestamp: frameTimestamp,
+              duration: frameDuration
+            });
+            try {
+              encoder.encode(outFrame, { keyFrame: processedFrames % 60 === 1 });
+            } finally {
+              outFrame.close();
+            }
+
+            const pct = Math.min(100, (processedFrames / totalFrames) * 100);
+            const elapsedSec = Math.max(0.01, (performance.now() - startMs) / 1000);
+            const fps = processedFrames / elapsedSec;
+            const etaSec = fps > 0 ? (totalFrames - processedFrames) / fps : 0;
+
+            el.renderProgressFill.style.width = `${pct.toFixed(1)}%`;
+            el.renderPctLabel.textContent = `${pct.toFixed(1)}%`;
+            el.renderStageLabel.textContent = `Swapping frame ${processedFrames} / ${totalFrames}...`;
+            el.statFrames.textContent = `${processedFrames} / ${totalFrames}`;
+            el.statFps.textContent = fps.toFixed(1);
+            el.statEta.textContent = formatShortEta(etaSec);
+            el.statHeld.textContent = String(heldFrames);
+          } finally {
+            try { videoFrame.close(); } catch (_) {}
+            queuedFrames -= 1;
+          }
+        })
+        .catch((err) => {
+          try { videoFrame.close(); } catch (_) {}
+          queuedFrames -= 1;
+          logMsg(`Frame pipeline error: ${err.message}`, "error");
+        });
+    },
+    error: (err) => {
+      logMsg(`VideoDecoder error: ${err.message}`, "error");
+    }
+  });
+
+  decoder.configure(decoderConfig);
+
+  const timescale = videoTrack.timescale || 1000;
+  for (let i = 0; i < totalFrames; i += 1) {
+    if (state.cancelRenderRequested) break;
+
+    while ((decoder.decodeQueueSize >= 5 || queuedFrames >= 4) && !state.cancelRenderRequested) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const s = videoSamples[i];
+    const chunk = new EncodedVideoChunk({
+      type: s.is_sync ? "key" : "delta",
+      timestamp: Math.round((s.cts * 1_000_000) / timescale),
+      duration: Math.round((s.duration * 1_000_000) / timescale),
+      data: s.data
+    });
+    decoder.decode(chunk);
+  }
+
+  await decoder.flush();
+  await frameQueueChain;
+
+  if (state.cancelRenderRequested) {
+    decoder.close();
+    encoder.close();
+    throw new Error("Render cancelled by user.");
+  }
+
+  await encoder.flush();
+  decoder.close();
+  encoder.close();
+
+  if (canMuxAac) {
+    const aScale = audioTrack.timescale || 44100;
+    for (let i = 0; i < audioSamples.length; i += 1) {
+      const s = audioSamples[i];
+      const meta =
+        i === 0 && audioDescription
+          ? { decoderConfig: { codec: audioTrack.codec, numberOfChannels: audioTrack.audio.channel_count || 2, sampleRate: audioTrack.audio.sample_rate || 44100, description: audioDescription } }
+          : undefined;
+      muxer.addAudioChunkRaw(
+        s.data,
+        s.is_sync ? "key" : "delta",
+        Math.round((s.cts * 1_000_000) / aScale),
+        Math.round((s.duration * 1_000_000) / aScale),
+        meta
+      );
+    }
+  }
+
+  muxer.finalize();
+  return {
+    blob: new Blob([muxer.target.buffer], { type: "video/mp4" }),
+    ext: "mp4",
+    frames: processedFrames,
+    held: heldFrames
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Fallback Pipeline: Deterministic Video Seek + MediaRecorder                */
+/* -------------------------------------------------------------------------- */
+
+function ensureAudioGraphForFallback() {
+  if (state.audioCtx) {
+    if (state.audioCtx.state === "suspended") state.audioCtx.resume().catch(() => {});
+    return;
+  }
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+
+  try {
+    state.audioCtx = new AudioCtx();
+    state.audioSrcNode = state.audioCtx.createMediaElementSource(el.hiddenSourceVideo);
+    state.audioDestNode = state.audioCtx.createMediaStreamDestination();
+    state.speakerGainNode = state.audioCtx.createGain();
+    state.audioSrcNode.connect(state.audioDestNode);
+    state.audioSrcNode.connect(state.speakerGainNode);
+    state.speakerGainNode.connect(state.audioCtx.destination);
+    state.speakerGainNode.gain.setValueAtTime(0, state.audioCtx.currentTime);
+  } catch (_) {}
+}
+
+async function renderWithMediaRecorderFallback() {
+  el.pipelineModeText.textContent = "Pipeline: MediaRecorder Fallback (WebM/MP4)";
+  logMsg("Using MediaRecorder fallback pipeline with WebAudio capture...", "info");
+
+  ensureAudioGraphForFallback();
+  const video = el.hiddenSourceVideo;
+  video.pause();
+  video.loop = false;
+  await seekVideo(video, 0);
+
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  originalFrameCanvas.width = vw;
+  originalFrameCanvas.height = vh;
+  exportCanvas.width = vw;
+  exportCanvas.height = vh;
+
+  originalFrameCanvas.getContext("2d").drawImage(video, 0, 0, vw, vh);
+  await processFrameIntoExportCanvas();
+
+  const mimeCandidates = [
+    { mime: "video/mp4;codecs=avc1,mp4a.40.2", ext: "mp4" },
+    { mime: "video/webm;codecs=vp9,opus", ext: "webm" },
+    { mime: "video/webm;codecs=vp8,opus", ext: "webm" },
+    { mime: "video/webm", ext: "webm" }
+  ];
+  const chosen = mimeCandidates.find((c) => MediaRecorder.isTypeSupported(c.mime)) || { mime: "", ext: "webm" };
+
+  const tracks = [...exportCanvas.captureStream(state.videoMeta.fps || 30).getVideoTracks()];
+  if (state.audioDestNode) {
+    tracks.push(...state.audioDestNode.stream.getAudioTracks());
+  }
+
+  const recorder = new MediaRecorder(
+    new MediaStream(tracks),
+    chosen.mime ? { mimeType: chosen.mime, videoBitsPerSecond: 6_000_000 } : { videoBitsPerSecond: 6_000_000 }
+  );
+  const chunks = [];
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
+  };
+
+  const dur = video.duration || 1;
+  const estTotal = Math.max(1, Math.round(dur * (state.videoMeta.fps || 30)));
+  let frames = 0;
+  let heldCount = 0;
+  const startMs = performance.now();
+
+  await new Promise((resolve, reject) => {
+    let finished = false;
+    const done = (cancelled) => {
+      if (finished) return;
+      finished = true;
+      video.pause();
+      if (recorder.state !== "inactive") {
+        recorder.onstop = () => (cancelled ? reject(new Error("Render cancelled by user.")) : resolve());
+        recorder.stop();
+      } else {
+        cancelled ? reject(new Error("Render cancelled by user.")) : resolve();
+      }
+    };
+
+    video.addEventListener("ended", () => done(false), { once: true });
+
+    const step = async () => {
+      if (state.cancelRenderRequested) {
+        done(true);
+        return;
+      }
+      if (video.ended || finished) return;
+
+      originalFrameCanvas.getContext("2d").drawImage(video, 0, 0, vw, vh);
+      const { held } = await processFrameIntoExportCanvas();
+      frames += 1;
+      if (held) heldCount += 1;
+      renderViewportDisplay();
+
+      const pct = Math.min(99.9, (video.currentTime / dur) * 100);
+      const elapsedSec = Math.max(0.01, (performance.now() - startMs) / 1000);
+      const fps = frames / elapsedSec;
+      const etaSec = pct > 0.5 ? elapsedSec / (pct / 100) - elapsedSec : 0;
+
+      el.renderProgressFill.style.width = `${pct.toFixed(1)}%`;
+      el.renderPctLabel.textContent = `${pct.toFixed(1)}%`;
+      el.renderStageLabel.textContent = `Swapping frame ${frames} / ~${estTotal}...`;
+      el.statFrames.textContent = `${frames} / ~${estTotal}`;
+      el.statFps.textContent = fps.toFixed(1);
+      el.statEta.textContent = formatShortEta(etaSec);
+      el.statHeld.textContent = String(heldCount);
+
+      if (typeof video.requestVideoFrameCallback === "function") {
+        video.requestVideoFrameCallback(step);
+      } else {
+        requestAnimationFrame(step);
+      }
+    };
+
+    recorder.start(250);
+    video
+      .play()
+      .then(() => {
+        if (typeof video.requestVideoFrameCallback === "function") {
+          video.requestVideoFrameCallback(step);
+        } else {
+          requestAnimationFrame(step);
+        }
+      })
+      .catch((err) => {
+        done(true);
+        reject(err);
+      });
+  });
+
+  return {
+    blob: new Blob(chunks, { type: chosen.mime || "video/webm" }),
+    ext: chosen.ext,
+    frames,
+    held: heldCount
+  };
+}
+
+async function startFullVideoRender() {
+  if (!state.detectorReady || !state.modelsReady || !state.sourceIdentityReady || !state.videoLoaded || state.isRendering) {
     return;
   }
 
-  state.isProcessing = true;
-  state.cancelRequested = false;
-  state.lastValidLandmarks = null;
-  state.missedFrames = 0;
-
-  if (state.exportedUrl) {
-    URL.revokeObjectURL(state.exportedUrl);
-    state.exportedUrl = null;
+  state.isRendering = true;
+  state.isPreviewPlaying = false;
+  el.playPreviewBtn.textContent = "Play";
+  el.hiddenSourceVideo.pause();
+  state.cancelRenderRequested = false;
+  state.trackHoldMap.clear();
+  if (state.outputUrl) {
+    URL.revokeObjectURL(state.outputUrl);
+    state.outputUrl = null;
   }
-  state.exportedBlob = null;
-  el.exportResultPanel.classList.add("hidden");
-
-  updateActionButtons();
-  ensureAudioGraph();
-  syncSpeakerMute();
+  state.outputBlob = null;
+  el.outputPreviewWrap.classList.add("hidden");
+  updateButtons();
 
   try {
-    el.sourceVideo.pause();
-    el.sourceVideo.loop = false;
-    await seekVideoToStart();
+    let result = null;
+    const isMp4Like = /\.(mp4|mov|m4v)$/i.test(state.videoFile?.name || "") || /mp4|quicktime/i.test(state.videoFile?.type || "");
 
-    const vw = el.sourceVideo.videoWidth;
-    const vh = el.sourceVideo.videoHeight;
-    if (!vw || !vh) {
-      throw new Error("Source video dimensions unavailable.");
+    if (isMp4Like) {
+      try {
+        result = await renderWithWebCodecsMp4();
+      } catch (wcErr) {
+        if (state.cancelRenderRequested) throw wcErr;
+        logMsg(`WebCodecs MP4 unavailable (${wcErr.message}); switching to MediaRecorder fallback.`, "warning");
+        result = await renderWithMediaRecorderFallback();
+      }
+    } else {
+      result = await renderWithMediaRecorderFallback();
     }
 
-    // Initialize exportCanvas dimensions BEFORE calling captureStream()
-    originalFrameCanvas.width = vw;
-    originalFrameCanvas.height = vh;
-    exportCanvas.width = vw;
-    exportCanvas.height = vh;
+    state.outputBlob = result.blob;
+    state.outputUrl = URL.createObjectURL(result.blob);
+    state.outputExt = result.ext;
 
-    // Render frame 0 immediately so stream has valid initial pixels
-    detectAndProcessCurrentVideoFrame();
+    el.renderProgressFill.style.width = "100%";
+    el.renderPctLabel.textContent = "100.0%";
+    el.renderStageLabel.textContent = `Render complete (${result.frames} frames, ${result.held} held).`;
+    el.statEta.textContent = "00:00";
 
-    const { mime, ext } = selectBestRecorderMime();
-    state.exportedMime = mime || "video/webm";
-    state.exportedExt = ext;
-    el.codecStat.textContent = mime ? mime.split(";")[0] : "webm";
+    el.downloadOutputBtn.textContent = `Download ${result.ext.toUpperCase()}`;
+    el.outputSizeLabel.textContent = `${(result.blob.size / (1024 * 1024)).toFixed(2)} MB • ${result.ext.toUpperCase()}`;
+    el.outputVideoPlayer.src = state.outputUrl;
+    el.outputPreviewWrap.classList.remove("hidden");
 
-    const canvasStream = exportCanvas.captureStream(30);
-    const tracks = [...canvasStream.getVideoTracks()];
-
-    if (state.audioDestNode) {
-      const audioTracks = state.audioDestNode.stream.getAudioTracks();
-      if (audioTracks.length > 0) {
-        tracks.push(...audioTracks);
-        logDiag("Audio track attached via WebAudio MediaStreamDestination.", "info");
-      }
-    }
-
-    const combinedStream = new MediaStream(tracks);
-    const recorderOpts = {
-      videoBitsPerSecond: 6_000_000
-    };
-    if (mime) recorderOpts.mimeType = mime;
-
-    const recorder = new MediaRecorder(combinedStream, recorderOpts);
-    activeRecorder = recorder;
-    const recordedChunks = [];
-
-    recorder.ondataavailable = (evt) => {
-      if (evt.data && evt.data.size > 0) {
-        recordedChunks.push(evt.data);
-      }
-    };
-
-    const duration = el.sourceVideo.duration || 1;
-    const startWallMs = performance.now();
-    let framesProcessed = 0;
-    let heldCount = 0;
-    let frameHandle = null;
-    const usesRvfc = typeof el.sourceVideo.requestVideoFrameCallback === "function";
-
-    logDiag(
-      `Starting full-video swap (${vw}x${vh}, ${duration.toFixed(1)}s) via ${
-        usesRvfc ? "requestVideoFrameCallback" : "requestAnimationFrame"
-      }...`,
-      "info"
-    );
-
-    const finishPromise = new Promise((resolve, reject) => {
-      let finalized = false;
-
-      const cleanupAndFinalize = (cancelled) => {
-        if (finalized) return;
-        finalized = true;
-
-        if (frameHandle !== null) {
-          if (usesRvfc && typeof el.sourceVideo.cancelVideoFrameCallback === "function") {
-            el.sourceVideo.cancelVideoFrameCallback(frameHandle);
-          } else {
-            cancelAnimationFrame(frameHandle);
-          }
-          frameHandle = null;
-        }
-
-        el.sourceVideo.pause();
-        el.sourceVideo.removeEventListener("ended", onVideoEnded);
-
-        if (recorder.state !== "inactive") {
-          recorder.onstop = () => {
-            if (cancelled) {
-              reject(new Error("Processing cancelled by user."));
-            } else {
-              resolve();
-            }
-          };
-          recorder.stop();
-        } else if (cancelled) {
-          reject(new Error("Processing cancelled by user."));
-        } else {
-          resolve();
-        }
-      };
-
-      activeCancelHandler = cleanupAndFinalize;
-
-      const onVideoEnded = () => {
-        el.progressFill.style.width = "100%";
-        el.progressPercentLabel.textContent = "100.0%";
-        cleanupAndFinalize(false);
-      };
-
-      el.sourceVideo.addEventListener("ended", onVideoEnded);
-
-      const processLoopTick = () => {
-        if (state.cancelRequested || finalized) return;
-        if (el.sourceVideo.ended) {
-          onVideoEnded();
-          return;
-        }
-
-        const { held } = detectAndProcessCurrentVideoFrame();
-        framesProcessed += 1;
-        if (held) heldCount += 1;
-
-        const curTime = el.sourceVideo.currentTime;
-        const pct = Math.min(99.9, (curTime / duration) * 100);
-        const elapsedSec = Math.max(0.001, (performance.now() - startWallMs) / 1000);
-        const fps = framesProcessed / elapsedSec;
-        const remainingSec = pct > 0.5 ? (elapsedSec / (pct / 100)) - elapsedSec : 0;
-
-        el.progressFill.style.width = `${pct.toFixed(1)}%`;
-        el.progressPercentLabel.textContent = `${pct.toFixed(1)}%`;
-        el.progressStatusLabel.textContent = `Processing video frame-by-frame (${formatDuration(
-          curTime
-        )} / ${formatDuration(duration)})...`;
-        el.fpsStat.textContent = fps.toFixed(1);
-        el.framesStat.textContent = String(framesProcessed);
-        el.heldStat.textContent = String(heldCount);
-        el.elapsedStat.textContent = formatDuration(elapsedSec);
-        el.etaStat.textContent = remainingSec > 0 ? formatDuration(remainingSec) : "00:00";
-
-        if (usesRvfc) {
-          frameHandle = el.sourceVideo.requestVideoFrameCallback(processLoopTick);
-        } else {
-          frameHandle = requestAnimationFrame(processLoopTick);
-        }
-      };
-
-      recorder.start(250);
-      el.sourceVideo
-        .play()
-        .then(() => {
-          if (usesRvfc) {
-            frameHandle = el.sourceVideo.requestVideoFrameCallback(processLoopTick);
-          } else {
-            frameHandle = requestAnimationFrame(processLoopTick);
-          }
-        })
-        .catch((playErr) => {
-          cleanupAndFinalize(true);
-          reject(playErr);
-        });
-    });
-
-    await finishPromise;
-
-    const finalBlob = new Blob(recordedChunks, { type: state.exportedMime });
-    state.exportedBlob = finalBlob;
-    state.exportedUrl = URL.createObjectURL(finalBlob);
-
-    el.exportedVideoPlayer.src = state.exportedUrl;
-    el.exportFileInfo.textContent = `${(finalBlob.size / (1024 * 1024)).toFixed(2)} MB • ${state.exportedExt.toUpperCase()}`;
-    el.exportResultPanel.classList.remove("hidden");
-    el.progressStatusLabel.textContent = `Complete! Processed ${framesProcessed} frames (${heldCount} blur-held).`;
-    el.etaStat.textContent = "00:00";
-
-    logDiag(
-      `Export complete: ${framesProcessed} frames (${heldCount} held), ${(finalBlob.size / (1024 * 1024)).toFixed(
+    logMsg(
+      `Render complete! ${result.frames} frames processed, output ${(result.blob.size / (1024 * 1024)).toFixed(
         2
-      )} MB ${state.exportedExt.toUpperCase()}.`,
+      )} MB (${result.ext.toUpperCase()}).`,
       "success"
     );
   } catch (err) {
-    if (state.cancelRequested) {
-      el.progressStatusLabel.textContent = "Processing stopped by user.";
-      logDiag("Video processing cancelled.", "warning");
-    } else {
-      el.progressStatusLabel.textContent = `Processing error: ${err.message}`;
-      logDiag(`Full-video swap failed: ${err.message}`, "error");
-    }
+    el.renderStageLabel.textContent = state.cancelRenderRequested ? "Render cancelled." : `Render failed: ${err.message}`;
+    logMsg(state.cancelRenderRequested ? "Render cancelled by user." : `Render failed: ${err.message}`, state.cancelRenderRequested ? "warning" : "error");
   } finally {
-    activeRecorder = null;
-    activeCancelHandler = null;
-    state.isProcessing = false;
-    syncSpeakerMute();
-    updateActionButtons();
+    state.isRendering = false;
+    updateButtons();
   }
-}
-
-function downloadExportedVideo() {
-  if (!state.exportedBlob || !state.exportedUrl) return;
-  const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const filename = `face-swap-video-${ts}.${state.exportedExt}`;
-
-  const link = document.createElement("a");
-  link.href = state.exportedUrl;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-
-  logDiag(`Downloaded ${filename}`, "success");
 }
 
 /* -------------------------------------------------------------------------- */
 /* Event Wiring                                                               */
 /* -------------------------------------------------------------------------- */
 
-function bindDragDrop(zone, onFile) {
+function bindDragDrop(elZone, onFiles) {
   ["dragenter", "dragover"].forEach((evt) => {
-    zone.addEventListener(evt, (e) => {
+    elZone.addEventListener(evt, (e) => {
       e.preventDefault();
-      zone.classList.add("drag-over");
+      elZone.classList.add("drag-over");
     });
   });
-
   ["dragleave", "drop"].forEach((evt) => {
-    zone.addEventListener(evt, (e) => {
+    elZone.addEventListener(evt, (e) => {
       e.preventDefault();
-      zone.classList.remove("drag-over");
+      elZone.classList.remove("drag-over");
     });
   });
-
-  zone.addEventListener("drop", (e) => {
-    const file = e.dataTransfer?.files?.[0];
-    if (file) onFile(file);
+  elZone.addEventListener("drop", (e) => {
+    if (e.dataTransfer?.files?.length) onFiles(e.dataTransfer.files);
   });
 }
 
-function bindSlider(inputEl, labelEl, formatter) {
+function bindSlider(slider, valEl, fmt, onLiveUpdate) {
   const sync = () => {
-    labelEl.textContent = formatter(inputEl.value);
+    valEl.textContent = fmt(slider.value);
   };
   sync();
-  inputEl.addEventListener("input", () => {
+  slider.addEventListener("input", () => {
     sync();
-    if (!state.isProcessing && state.engineReady && state.videoLoaded && state.faceLocked && originalFrameCanvas.width) {
-      detectAndProcessCurrentVideoFrame();
-    }
+    if (onLiveUpdate) onLiveUpdate();
   });
 }
 
 function wireEvents() {
-  el.retryEngineBtn.addEventListener("click", initMediaPipeEngine);
-
-  el.videoInput.addEventListener("change", (e) => {
-    const file = e.target.files?.[0];
-    if (file) handleVideoUpload(file);
-  });
-  bindDragDrop(el.videoDropzone, handleVideoUpload);
-
-  el.sourceVideo.addEventListener("loadedmetadata", () => {
-    const vw = el.sourceVideo.videoWidth;
-    const vh = el.sourceVideo.videoHeight;
-    const dur = el.sourceVideo.duration;
-    el.videoMetaResolution.textContent = `Res: ${vw}x${vh}`;
-    el.videoMetaDuration.textContent = `Duration: ${formatDuration(dur)}`;
-    el.videoMetaAudio.textContent = "Audio: Ready";
-    logDiag(`Video metadata: ${vw}x${vh}, duration ${formatDuration(dur)}.`, "info");
-    updateActionButtons();
+  el.loadModelsBtn.addEventListener("click", triggerModelLoad);
+  el.clearCacheBtn.addEventListener("click", async () => {
+    await callWorker("clear-cache");
+    state.modelsReady = false;
+    el.arcfaceStatus.className = "mini-status pending";
+    el.arcfaceStatus.textContent = "Pending";
+    el.inswapperStatus.className = "mini-status pending";
+    el.inswapperStatus.textContent = "Pending";
+    setPill(el.cacheBadge, el.cacheBadgeText, "idle", "Models: Cleared");
+    logMsg("IndexedDB ONNX weight cache cleared.", "info");
+    updateButtons();
   });
 
-  el.sourceVideo.addEventListener("error", () => {
-    logDiag("Browser could not decode the uploaded video codec. Try H.264 MP4 or WebM.", "error");
+  el.sourceFaceInput.addEventListener("change", (e) => handleSourcePhotoFiles(e.target.files));
+  bindDragDrop(el.sourceDropzone, handleSourcePhotoFiles);
+
+  el.targetVideoInput.addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    if (f) handleTargetVideoFile(f);
+  });
+  bindDragDrop(el.videoDropzone, (files) => handleTargetVideoFile(files[0]));
+
+  el.hiddenSourceVideo.addEventListener("loadedmetadata", async () => {
+    const v = el.hiddenSourceVideo;
+    state.videoMeta.width = v.videoWidth;
+    state.videoMeta.height = v.videoHeight;
+    state.videoMeta.duration = v.duration || 0;
+    state.videoLoaded = true;
+
+    el.specRes.textContent = `${v.videoWidth}×${v.videoHeight}`;
+    el.specDur.textContent = formatShortEta(v.duration);
+    el.frameScrubBar.max = String(v.duration || 100);
+    el.frameScrubBar.value = "0";
+    el.scrubTimeDur.textContent = formatClock(v.duration);
+    el.scrubTimeCur.textContent = formatClock(0);
+
+    updateButtons();
+    await swapAndDisplayCurrentFrame();
   });
 
-  el.faceInput.addEventListener("change", (e) => {
-    const file = e.target.files?.[0];
-    if (file) handleFacePhotoUpload(file);
-  });
-  bindDragDrop(el.faceDropzone, handleFacePhotoUpload);
-
-  el.showMeshCheckbox.addEventListener("change", renderTargetFacePreview);
-  el.muteDuringProcessCheckbox.addEventListener("change", syncSpeakerMute);
-
-  el.clearLogBtn.addEventListener("click", () => {
-    el.diagnosticLog.innerHTML = "";
+  el.hiddenSourceVideo.addEventListener("timeupdate", () => {
+    const v = el.hiddenSourceVideo;
+    el.frameScrubBar.value = String(v.currentTime);
+    el.scrubTimeCur.textContent = formatClock(v.currentTime);
   });
 
-  el.modeBtns.forEach((btn) => {
+  el.hiddenSourceVideo.addEventListener("seeked", () => {
+    if (!state.isRendering && !state.isPreviewPlaying) {
+      swapAndDisplayCurrentFrame();
+    }
+  });
+
+  el.frameScrubBar.addEventListener("input", () => {
+    if (!state.videoLoaded || state.isRendering) return;
+    el.hiddenSourceVideo.pause();
+    state.isPreviewPlaying = false;
+    el.playPreviewBtn.textContent = "Play";
+    el.hiddenSourceVideo.currentTime = Number(el.frameScrubBar.value);
+  });
+
+  el.playPreviewBtn.addEventListener("click", () => {
+    if (!state.videoLoaded || state.isRendering) return;
+    const v = el.hiddenSourceVideo;
+    if (v.paused || v.ended) {
+      state.isPreviewPlaying = true;
+      el.playPreviewBtn.textContent = "Pause";
+      v.play();
+      const tick = async () => {
+        if (!state.isPreviewPlaying || v.paused || v.ended || state.isRendering) {
+          state.isPreviewPlaying = false;
+          el.playPreviewBtn.textContent = "Play";
+          return;
+        }
+        await swapAndDisplayCurrentFrame();
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    } else {
+      state.isPreviewPlaying = false;
+      v.pause();
+      el.playPreviewBtn.textContent = "Play";
+    }
+  });
+
+  el.refreshFrameBtn.addEventListener("click", swapAndDisplayCurrentFrame);
+  el.scanFacesBtn.addEventListener("click", scanVideoFaces);
+
+  el.swapAllChip.addEventListener("click", async () => {
+    state.selectedClusterId = -1;
+    renderFaceSelectorStrip();
+    if (!state.isRendering && state.videoLoaded) {
+      await swapAndDisplayCurrentFrame();
+    }
+  });
+
+  el.viewTabBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
-      el.modeBtns.forEach((b) => b.classList.remove("active"));
+      el.viewTabBtns.forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      state.viewMode = btn.dataset.mode;
-      renderPreviewViewport();
+      state.viewMode = btn.dataset.view;
+      renderViewportDisplay();
     });
   });
 
   el.splitRange.addEventListener("input", () => {
     state.splitPercent = Number(el.splitRange.value);
-    renderPreviewViewport();
+    renderViewportDisplay();
   });
 
-  el.previewFrameBtn.addEventListener("click", previewSingleFrame);
-  el.startSwapBtn.addEventListener("click", startFullVideoSwap);
-  el.stopSwapBtn.addEventListener("click", () => stopVideoProcessing(true));
-  el.downloadVideoBtn.addEventListener("click", downloadExportedVideo);
+  el.clearConsoleBtn.addEventListener("click", () => {
+    el.consoleLog.innerHTML = "";
+  });
 
-  bindSlider(el.colorMatchSlider, el.colorMatchValue, (v) => `${v}%`);
-  bindSlider(el.featherSlider, el.featherValue, (v) => `${v} px`);
-  bindSlider(el.opacitySlider, el.opacityValue, (v) => `${v}%`);
-  bindSlider(el.smoothingSlider, el.smoothingValue, (v) => `${v}%`);
+  el.renderVideoBtn.addEventListener("click", startFullVideoRender);
+  el.cancelRenderBtn.addEventListener("click", () => {
+    state.cancelRenderRequested = true;
+    logMsg("Cancellation requested...", "warning");
+  });
+
+  el.downloadOutputBtn.addEventListener("click", () => {
+    if (!state.outputBlob || !state.outputUrl) return;
+    const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const a = document.createElement("a");
+    a.href = state.outputUrl;
+    a.download = `facefusion-swap-${ts}.${state.outputExt}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    logMsg(`Downloaded facefusion-swap-${ts}.${state.outputExt}`, "success");
+  });
+
+  const liveRefresh = () => {
+    if (!state.isRendering && state.videoLoaded && originalFrameCanvas.width) {
+      processFrameIntoExportCanvas().then(renderViewportDisplay);
+    }
+  };
+
+  bindSlider(el.confidenceSlider, el.confidenceVal, (v) => Number(v).toFixed(2), () => {
+    updateDetectorConfidence();
+    liveRefresh();
+  });
+  bindSlider(el.smoothingSlider, el.smoothingVal, (v) => `${v}%`);
+  bindSlider(el.maskBlurSlider, el.maskBlurVal, (v) => `${v} px`, liveRefresh);
+  bindSlider(el.maskPaddingSlider, el.maskPaddingVal, (v) => `${Number(v) >= 0 ? "+" : ""}${v}%`, liveRefresh);
+  bindSlider(el.opacitySlider, el.opacityVal, (v) => `${v}%`, liveRefresh);
+
+  el.colorTransferToggle.addEventListener("change", liveRefresh);
+  el.sharpenToggle.addEventListener("change", liveRefresh);
 }
 
 wireEvents();
-updateActionButtons();
-initMediaPipeEngine();
+updateButtons();
+initWorker();
+initKeypointDetector();

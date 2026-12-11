@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FaceSwap Studio Pro — Full-Video Client-Side AI Face Swap</title>
+  <title>FaceFusion Web Studio — Local ONNX WebGPU &amp; WebCodecs MP4</title>
   <meta
     name="description"
-    content="100% client-side full-video face swapping powered by Google MediaPipe 478-landmark detection, Delaunay triangulation, affine warping, and WebAudio/MediaRecorder export."
+    content="Unrestricted 100% local FaceFusion Web Studio powered by ONNX Runtime Web (WebGPU/WASM SIMD), ArcFace, InSwapper-128, and WebCodecs MP4 muxing."
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -17,258 +17,357 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div class="studio-shell">
-    <!-- Header -->
+  <div class="workstation-shell">
+    <!-- Top Bar -->
     <header class="topbar">
       <div class="brand">
-        <div class="brand-badge" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <path d="M12 2L4 6.5v5.5c0 5.1 3.4 9.6 8 10.9 4.6-1.3 8-5.8 8-10.9V6.5L12 2z" />
-            <circle cx="9.2" cy="10.2" r="1" fill="currentColor" />
-            <circle cx="14.8" cy="10.2" r="1" fill="currentColor" />
-            <path d="M9.5 14.3c1.5 1.2 3.5 1.2 5 0" stroke-linecap="round" />
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
+            <circle cx="9.3" cy="10.8" r="1" fill="currentColor" />
+            <circle cx="14.7" cy="10.8" r="1" fill="currentColor" />
+            <path d="M9.4 14.8c1.5 1.1 3.7 1.1 5.2 0" stroke-linecap="round" />
           </svg>
         </div>
         <div>
-          <h1>FaceSwap Studio <span class="pro-tag">FULL VIDEO</span></h1>
+          <h1>FaceFusion <span class="accent-title">Web Studio</span></h1>
           <p class="subtitle">
-            MediaPipe 478 Landmarks &bull; Delaunay Affine Warping &bull; 100% In-Browser WebGL/WASM
+            100% Local ONNX Runtime Web &bull; ArcFace + InSwapper-128 &bull; WebCodecs MP4 &bull; Zero Cloud / Zero Filters
           </p>
         </div>
       </div>
 
-      <div class="engine-controls">
-        <div id="enginePill" class="engine-pill loading" role="status" aria-live="polite">
+      <div class="status-badges">
+        <div id="epBadge" class="pill pill-loading" title="Active ONNX Execution Provider">
           <span class="dot"></span>
-          <span id="engineStatusText">Loading MediaPipe FaceLandmarker...</span>
+          <span id="epBadgeText">Initializing Runtime...</span>
         </div>
-        <button id="retryEngineBtn" class="btn btn-ghost btn-sm hidden" type="button">
-          Retry Load
-        </button>
+        <div id="detectorBadge" class="pill pill-loading" title="5-Keypoint Landmark Detector">
+          <span class="dot"></span>
+          <span id="detectorBadgeText">Loading Keypoint Detector...</span>
+        </div>
+        <div id="cacheBadge" class="pill pill-idle" title="IndexedDB ONNX Weight Cache">
+          <span class="dot"></span>
+          <span id="cacheBadgeText">Models: Not Loaded</span>
+        </div>
       </div>
     </header>
 
-    <!-- Main Studio Layout -->
-    <main class="studio-grid">
-      <!-- Left Sidebar: Inputs & Controls -->
-      <aside class="sidebar-stack">
-        <!-- 1. Source Video Card -->
-        <section class="panel" aria-labelledby="sourceVideoTitle">
-          <div class="panel-head">
-            <div>
-              <span class="step-kicker">Step 1</span>
-              <h2 id="sourceVideoTitle">Source Video</h2>
-            </div>
-            <label for="videoInput" class="btn btn-secondary btn-sm">Upload Video</label>
-            <input id="videoInput" type="file" accept="video/*" class="sr-only" />
+    <!-- 3-Column Workstation Grid -->
+    <main class="workstation-grid">
+      <!-- LEFT CONTROL PANEL -->
+      <aside class="col-panel left-col">
+        <!-- Execution & IndexedDB Cache Manager -->
+        <section class="card" aria-labelledby="runtimeCardTitle">
+          <div class="card-head">
+            <h2 id="runtimeCardTitle">Execution &amp; Model Cache</h2>
+            <span class="tag">ONNX</span>
           </div>
 
-          <div id="videoDropzone" class="drop-box video-box">
-            <div id="videoEmptyState" class="empty-prompt">
-              <div class="icon-chip" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <rect x="2.5" y="4.5" width="19" height="15" rx="3" />
-                  <polygon points="10,9 16,12 10,15" fill="currentColor" stroke="none" />
-                </svg>
+          <div class="field-group">
+            <label for="epSelect">Execution Provider</label>
+            <select id="epSelect" class="select-input">
+              <option value="auto" selected>Auto (WebGPU &rarr; WASM SIMD)</option>
+              <option value="webgpu">WebGPU (Hardware GPU)</option>
+              <option value="wasm">WASM SIMD (CPU Fallback)</option>
+            </select>
+          </div>
+
+          <div class="model-cache-list">
+            <div class="model-row">
+              <div>
+                <div class="model-name">w600k_r50.onnx <span class="model-size">166 MB</span></div>
+                <div class="model-desc">ArcFace 512-D Identity Encoder</div>
               </div>
-              <p class="empty-title">Drop source video here</p>
-              <p class="empty-sub">MP4, WebM, or MOV &bull; Processed frame-by-frame with audio</p>
-              <label for="videoInput" class="btn btn-primary btn-sm">Select Video</label>
+              <span id="arcfaceStatus" class="mini-status pending">Pending</span>
             </div>
-            <video
-              id="sourceVideo"
-              class="hidden"
-              controls
-              playsinline
-              preload="metadata"
-              crossorigin="anonymous"
-            ></video>
-          </div>
-
-          <div class="meta-strip">
-            <span id="videoMetaResolution">Res: —</span>
-            <span id="videoMetaDuration">Duration: —</span>
-            <span id="videoMetaAudio">Audio: —</span>
-          </div>
-        </section>
-
-        <!-- 2. Target Face Photo Card -->
-        <section class="panel" aria-labelledby="targetFaceTitle">
-          <div class="panel-head">
-            <div>
-              <span class="step-kicker">Step 2</span>
-              <h2 id="targetFaceTitle">Target Replacement Face</h2>
-            </div>
-            <div class="head-actions">
-              <span id="faceLockBadge" class="lock-badge idle">No Face</span>
-              <label for="faceInput" class="btn btn-secondary btn-sm">Upload Photo</label>
-              <input id="faceInput" type="file" accept="image/*" class="sr-only" />
+            <div class="model-row">
+              <div>
+                <div class="model-name">inswapper_128.onnx <span class="model-size">528 MB</span></div>
+                <div class="model-desc">128&times;128 Neural Face Swapper + emap</div>
+              </div>
+              <span id="inswapperStatus" class="mini-status pending">Pending</span>
             </div>
           </div>
 
-          <div class="face-row">
-            <div id="faceDropzone" class="drop-box face-box">
-              <div id="faceEmptyState" class="empty-prompt compact">
-                <p class="empty-title">Drop face photo</p>
-                <p class="empty-sub">Clear front portrait</p>
-                <label for="faceInput" class="btn btn-secondary btn-sm">Choose Image</label>
-              </div>
-              <canvas id="facePreviewCanvas" class="hidden"></canvas>
+          <div id="modelDownloadBox" class="model-dl-box hidden">
+            <div class="dl-head">
+              <span id="modelDlLabel">Downloading weights...</span>
+              <span id="modelDlPct" class="mono">0%</span>
             </div>
-
-            <div class="sliders-box">
-              <div class="slider-item">
-                <div class="slider-head">
-                  <label for="colorMatchSlider">Color &amp; Luminance Match</label>
-                  <span id="colorMatchValue" class="mono">80%</span>
-                </div>
-                <input id="colorMatchSlider" type="range" min="0" max="100" value="80" />
-              </div>
-
-              <div class="slider-item">
-                <div class="slider-head">
-                  <label for="featherSlider">Mask Feathering</label>
-                  <span id="featherValue" class="mono">14 px</span>
-                </div>
-                <input id="featherSlider" type="range" min="2" max="36" value="14" />
-              </div>
-
-              <div class="slider-item">
-                <div class="slider-head">
-                  <label for="opacitySlider">Blend Opacity</label>
-                  <span id="opacityValue" class="mono">96%</span>
-                </div>
-                <input id="opacitySlider" type="range" min="50" max="100" value="96" />
-              </div>
-
-              <div class="slider-item">
-                <div class="slider-head">
-                  <label for="smoothingSlider">Landmark Stabilization</label>
-                  <span id="smoothingValue" class="mono">35%</span>
-                </div>
-                <input id="smoothingSlider" type="range" min="0" max="75" value="35" />
-              </div>
-
-              <label class="checkbox-row">
-                <input id="showMeshCheckbox" type="checkbox" checked />
-                <span>Show 478-landmark mesh preview on photo</span>
-              </label>
+            <div class="progress-track sm">
+              <div id="modelDlFill" class="progress-fill"></div>
             </div>
+          </div>
+
+          <div class="btn-row">
+            <button id="loadModelsBtn" class="btn btn-primary flex-1" type="button">
+              Load / Download Models
+            </button>
+            <button id="clearCacheBtn" class="btn btn-ghost btn-sm" type="button" title="Delete cached ONNX weights from IndexedDB">
+              Clear Cache
+            </button>
           </div>
         </section>
 
-        <!-- 3. Diagnostic Logs -->
-        <section class="panel log-panel" aria-labelledby="diagTitle">
-          <div class="panel-head">
-            <div>
-              <span class="step-kicker">Diagnostics</span>
-              <h2 id="diagTitle">Pipeline Status Log</h2>
-            </div>
-            <button id="clearLogBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+        <!-- Detection & Alignment Controls -->
+        <section class="card" aria-labelledby="detectCardTitle">
+          <div class="card-head">
+            <h2 id="detectCardTitle">Detection &amp; Alignment</h2>
+            <span class="tag">5-KP</span>
           </div>
-          <div id="diagnosticLog" class="diagnostic-log" aria-live="polite"></div>
+
+          <div class="slider-control">
+            <div class="slider-meta">
+              <label for="confidenceSlider">Detection Confidence</label>
+              <span id="confidenceVal" class="mono">0.25</span>
+            </div>
+            <input id="confidenceSlider" type="range" min="0.15" max="0.95" step="0.05" value="0.25" />
+            <p class="hint">Lower (0.15&ndash;0.30) boosts recall in dark/tilted/blurry frames.</p>
+          </div>
+
+          <div class="slider-control">
+            <div class="slider-meta">
+              <label for="smoothingSlider">Landmark Smoothing (EMA)</label>
+              <span id="smoothingVal" class="mono">35%</span>
+            </div>
+            <input id="smoothingSlider" type="range" min="0" max="80" step="5" value="35" />
+          </div>
+
+          <label class="toggle-row">
+            <input id="occlusionHoldToggle" type="checkbox" checked />
+            <span>5-Frame Occlusion Hold (anti-flicker)</span>
+          </label>
+        </section>
+
+        <!-- Masking & Harmonizer Controls -->
+        <section class="card" aria-labelledby="maskCardTitle">
+          <div class="card-head">
+            <h2 id="maskCardTitle">Masking &amp; Harmonizer</h2>
+            <span class="tag">POST</span>
+          </div>
+
+          <div class="slider-control">
+            <div class="slider-meta">
+              <label for="maskBlurSlider">Mask Blur</label>
+              <span id="maskBlurVal" class="mono">12 px</span>
+            </div>
+            <input id="maskBlurSlider" type="range" min="2" max="36" step="1" value="12" />
+          </div>
+
+          <div class="slider-control">
+            <div class="slider-meta">
+              <label for="maskPaddingSlider">Mask Padding</label>
+              <span id="maskPaddingVal" class="mono">+4%</span>
+            </div>
+            <input id="maskPaddingSlider" type="range" min="-12" max="20" step="1" value="4" />
+          </div>
+
+          <div class="slider-control">
+            <div class="slider-meta">
+              <label for="opacitySlider">Blend Opacity</label>
+              <span id="opacityVal" class="mono">100%</span>
+            </div>
+            <input id="opacitySlider" type="range" min="40" max="100" step="1" value="100" />
+          </div>
+
+          <label class="toggle-row">
+            <input id="colorTransferToggle" type="checkbox" checked />
+            <span>Color Transfer (Lighting Match)</span>
+          </label>
+
+          <label class="toggle-row">
+            <input id="sharpenToggle" type="checkbox" checked />
+            <span>Face Detail Sharpening</span>
+          </label>
         </section>
       </aside>
 
-      <!-- Right Main Stage: Preview, Progress, Export -->
-      <section class="stage-stack">
-        <section class="panel stage-panel" aria-labelledby="stageTitle">
-          <div class="panel-head stage-head">
+      <!-- CENTER INTERACTIVE VIEWPORT -->
+      <section class="col-panel center-col">
+        <div class="card viewport-card">
+          <div class="card-head">
             <div>
-              <span class="step-kicker">Step 3 &amp; Live Monitor</span>
-              <h2 id="stageTitle">Real-Time Swapped Video Viewport</h2>
+              <h2>Interactive Preview Viewport</h2>
+              <p class="card-sub">Scrub any frame &bull; Drag split divider to compare Before / After</p>
             </div>
-
-            <div class="view-mode-group" role="group" aria-label="Preview mode">
-              <button class="mode-btn active" data-mode="side-by-side" type="button">Side-by-Side</button>
-              <button class="mode-btn" data-mode="split" type="button">Split Slider</button>
-              <button class="mode-btn" data-mode="swapped" type="button">Swapped Only</button>
-            </div>
-          </div>
-
-          <!-- Action Toolbar -->
-          <div class="transport-bar">
-            <div class="transport-buttons">
-              <button id="startSwapBtn" class="btn btn-accent" type="button" disabled>
-                Start Full Video Swap
-              </button>
-              <button id="stopSwapBtn" class="btn btn-danger hidden" type="button">
-                Stop Processing
-              </button>
-              <button id="previewFrameBtn" class="btn btn-secondary btn-sm" type="button" disabled>
-                Preview Current Frame
-              </button>
-            </div>
-
-            <div class="export-actions">
-              <label class="checkbox-row compact">
-                <input id="muteDuringProcessCheckbox" type="checkbox" checked />
-                <span>Mute speakers while processing</span>
-              </label>
-              <button id="downloadVideoBtn" class="btn btn-success" type="button" disabled>
-                Download Swapped Video
-              </button>
+            <div class="view-tabs" role="group" aria-label="Viewport Display Mode">
+              <button class="tab-btn active" data-view="split" type="button">Split</button>
+              <button class="tab-btn" data-view="side-by-side" type="button">Side-by-Side</button>
+              <button class="tab-btn" data-view="swapped" type="button">Swapped</button>
             </div>
           </div>
 
-          <!-- Progress & Telemetry -->
-          <div class="progress-card">
-            <div class="progress-top">
-              <span id="progressStatusLabel" class="progress-label">Waiting for source video &amp; target face...</span>
-              <span id="progressPercentLabel" class="mono">0.0%</span>
-            </div>
-            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-              <div id="progressFill" class="progress-fill"></div>
-            </div>
-            <div class="telemetry-grid">
-              <div><span class="t-key">FPS</span><span id="fpsStat" class="t-val">0.0</span></div>
-              <div><span class="t-key">Frames</span><span id="framesStat" class="t-val">0</span></div>
-              <div><span class="t-key">Held (Blur)</span><span id="heldStat" class="t-val">0</span></div>
-              <div><span class="t-key">Elapsed</span><span id="elapsedStat" class="t-val">00:00</span></div>
-              <div><span class="t-key">ETA</span><span id="etaStat" class="t-val">—</span></div>
-              <div><span class="t-key">Codec</span><span id="codecStat" class="t-val">—</span></div>
-            </div>
-          </div>
-
-          <!-- Interactive Viewport -->
-          <div id="viewportContainer" class="viewport-container">
-            <div id="viewportEmptyState" class="empty-prompt">
-              <p class="empty-title">Ready for Full-Video Face Swap</p>
-              <p class="empty-sub">
-                Upload a video and a target face photo, then click <strong>Preview Current Frame</strong> or
-                <strong>Start Full Video Swap</strong>.
+          <div id="viewportStage" class="viewport-stage">
+            <div id="viewportPlaceholder" class="empty-stage">
+              <div class="stage-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <rect x="3" y="4" width="18" height="14" rx="2.5" />
+                  <path d="M12 4v14" stroke-dasharray="3 2" />
+                </svg>
+              </div>
+              <h3>Load Models, Source Face &amp; Target Video</h3>
+              <p>
+                Scrub the timeline or click <strong>Render Full Video</strong>. All neural inference runs locally on your GPU/CPU.
               </p>
             </div>
 
-            <canvas id="previewCanvas" class="hidden"></canvas>
+            <canvas id="viewportCanvas" class="hidden"></canvas>
 
-            <!-- Draggable Split-Screen Overlay Handle -->
-            <div id="splitOverlay" class="split-overlay hidden">
+            <div id="splitSliderOverlay" class="split-overlay hidden">
+              <div id="splitLineVisual" class="split-line-visual">
+                <span class="split-knob">&#8596;</span>
+              </div>
               <input
                 id="splitRange"
                 class="split-range"
                 type="range"
-                min="5"
-                max="95"
+                min="2"
+                max="98"
                 value="50"
-                aria-label="Split screen comparison slider"
+                aria-label="Before and after split comparison slider"
               />
             </div>
           </div>
+
+          <!-- Frame Scrubber -->
+          <div class="scrubber-bar">
+            <button id="playPreviewBtn" class="btn btn-secondary btn-sm" type="button" disabled>Play</button>
+            <span id="scrubTimeCur" class="mono">00:00.0</span>
+            <input id="frameScrubBar" type="range" min="0" max="100" step="0.02" value="0" disabled />
+            <span id="scrubTimeDur" class="mono">00:00.0</span>
+            <button id="refreshFrameBtn" class="btn btn-ghost btn-sm" type="button" disabled>
+              Swap Frame
+            </button>
+          </div>
+        </div>
+
+        <!-- Multi-Face Target Selector Strip -->
+        <section class="card" aria-labelledby="multiFaceTitle">
+          <div class="card-head">
+            <div>
+              <h2 id="multiFaceTitle">Target Face Selector</h2>
+              <p class="card-sub">Select a specific person in the video or swap all detected faces</p>
+            </div>
+            <button id="scanFacesBtn" class="btn btn-secondary btn-sm" type="button" disabled>
+              Scan Video Faces
+            </button>
+          </div>
+
+          <div id="faceStrip" class="face-strip">
+            <button id="swapAllChip" class="face-target-card active" data-cluster="-1" type="button">
+              <span class="all-badge">ALL</span>
+              <span class="face-label">Swap All Faces</span>
+            </button>
+          </div>
         </section>
 
-        <!-- Final Exported Video Playback Card -->
-        <section id="exportResultPanel" class="panel hidden" aria-labelledby="exportResultTitle">
-          <div class="panel-head">
-            <div>
-              <span class="step-kicker">Export Ready</span>
-              <h2 id="exportResultTitle">Swapped Output Video (with Audio)</h2>
-            </div>
-            <span id="exportFileInfo" class="mono"></span>
+        <!-- Diagnostic Console -->
+        <section class="card console-card" aria-labelledby="consoleTitle">
+          <div class="card-head">
+            <h2 id="consoleTitle">Pipeline Console</h2>
+            <button id="clearConsoleBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
           </div>
-          <video id="exportedVideoPlayer" controls playsinline class="exported-video"></video>
+          <div id="consoleLog" class="console-log" aria-live="polite"></div>
         </section>
       </section>
+
+      <!-- RIGHT MEDIA & RENDER PANEL -->
+      <aside class="col-panel right-col">
+        <!-- Source Face Dropzone (Multi-Photo Reference) -->
+        <section class="card" aria-labelledby="sourceFaceTitle">
+          <div class="card-head">
+            <div>
+              <h2 id="sourceFaceTitle">Source Face Identity</h2>
+              <p class="card-sub">Multi-photo embedding averaging supported</p>
+            </div>
+            <label for="sourceFaceInput" class="btn btn-secondary btn-sm">Add Photo(s)</label>
+            <input id="sourceFaceInput" type="file" accept="image/*" multiple class="sr-only" />
+          </div>
+
+          <div id="sourceDropzone" class="dropzone">
+            <p class="dz-title">Drop reference face photos here</p>
+            <p class="dz-sub">Add 1&ndash;5 angles of the same person for stronger likeness</p>
+          </div>
+
+          <div id="sourceThumbs" class="source-thumbs hidden"></div>
+          <div id="embeddingStatus" class="info-strip">Identity Vector: Not extracted</div>
+        </section>
+
+        <!-- Target Video Dropzone -->
+        <section class="card" aria-labelledby="targetVideoTitle">
+          <div class="card-head">
+            <div>
+              <h2 id="targetVideoTitle">Target Video</h2>
+              <p class="card-sub">MP4, MOV, WebM, AVI, MKV</p>
+            </div>
+            <label for="targetVideoInput" class="btn btn-secondary btn-sm">Select Video</label>
+            <input id="targetVideoInput" type="file" accept="video/*,.mkv,.avi,.mov,.mp4,.webm" class="sr-only" />
+          </div>
+
+          <div id="videoDropzone" class="dropzone video-dz">
+            <div id="videoDzEmpty">
+              <p class="dz-title">Drop target video here</p>
+              <p class="dz-sub">Preserves resolution, aspect ratio, FPS &amp; audio</p>
+            </div>
+            <video id="hiddenSourceVideo" class="mini-video hidden" muted playsinline preload="metadata"></video>
+          </div>
+
+          <div class="video-specs">
+            <div><span>Resolution</span><strong id="specRes">&mdash;</strong></div>
+            <div><span>FPS</span><strong id="specFps">&mdash;</strong></div>
+            <div><span>Codec</span><strong id="specCodec">&mdash;</strong></div>
+            <div><span>Duration</span><strong id="specDur">&mdash;</strong></div>
+          </div>
+        </section>
+
+        <!-- Render & Export Panel -->
+        <section class="card render-card" aria-labelledby="renderCardTitle">
+          <div class="card-head">
+            <div>
+              <h2 id="renderCardTitle">Render &amp; Export</h2>
+              <p id="pipelineModeText" class="card-sub">Pipeline: Ready (WebCodecs / Fallback)</p>
+            </div>
+          </div>
+
+          <div class="render-progress">
+            <div class="dl-head">
+              <span id="renderStageLabel">Waiting for models, source face &amp; video</span>
+              <span id="renderPctLabel" class="mono">0.0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="renderProgressFill" class="progress-fill"></div>
+            </div>
+          </div>
+
+          <div class="render-stats">
+            <div><span>Frames</span><strong id="statFrames">0 / 0</strong></div>
+            <div><span>Live FPS</span><strong id="statFps">0.0</strong></div>
+            <div><span>ETA</span><strong id="statEta">&mdash;</strong></div>
+            <div><span>Held</span><strong id="statHeld">0</strong></div>
+          </div>
+
+          <div class="render-actions">
+            <button id="renderVideoBtn" class="btn btn-primary btn-lg" type="button" disabled>
+              Render Full Video
+            </button>
+            <button id="cancelRenderBtn" class="btn btn-danger btn-lg hidden" type="button">
+              Cancel Render
+            </button>
+            <button id="downloadOutputBtn" class="btn btn-success btn-lg" type="button" disabled>
+              Download MP4
+            </button>
+          </div>
+
+          <div id="outputPreviewWrap" class="output-preview hidden">
+            <div class="output-meta-row">
+              <span>Final Output</span>
+              <span id="outputSizeLabel" class="mono"></span>
+            </div>
+            <video id="outputVideoPlayer" controls playsinline class="mini-video"></video>
+          </div>
+        </section>
+      </aside>
     </main>
   </div>
 
